@@ -267,6 +267,63 @@ test('Replay guard prevents double-decryption of duplicate envelope', () => {
   }, /Replay protection rejected packet: DUPLICATE_PACKET_ID/);
 });
 
+test('Step 08: ReplayGuard validates safe ints, read-only check(), pruning, TTL, and maxEntries', () => {
+  const guard = new ReplayGuard({ windowCapacity: 10, maxEntries: 2, entryTtlMs: 1000 });
+  const now = 1_700_000_000_000;
+
+  for (const badId of [NaN, Infinity, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '1']) {
+    assert.strictEqual(guard.check('dev-a', badId, now, now).valid, false);
+    assert.strictEqual(guard.check('dev-a', badId, now, now).reason, 'INVALID_PACKET_ID');
+  }
+
+  // check() must not mutate state
+  assert.strictEqual(guard.check('dev-a', 10, now, now).valid, true);
+  assert.strictEqual(guard.check('dev-a', 10, now, now).valid, true);
+  guard.record('dev-a', 10, now);
+  assert.strictEqual(guard.check('dev-a', 10, now, now).reason, 'DUPLICATE_PACKET_ID');
+
+  // Exact pruning boundary: capacity 10 at highest 10 allows 1..9, rejects 0
+  for (let i = 1; i <= 9; i++) {
+    assert.strictEqual(guard.checkAndRecord('dev-a', i, now, now).valid, true);
+  }
+  assert.strictEqual(guard.check('dev-a', 0, now, now).reason, 'PACKET_BEHIND_WINDOW');
+  assert.strictEqual(guard.checkAndRecord('dev-a', 11, now, now).valid, true);
+  assert.strictEqual(guard.deviceStates.get('dev-a').seenIds.has(1), false);
+
+  // maxEntries LRU cap
+  assert.strictEqual(guard.checkAndRecord('dev-b', 1, now + 1, now + 1).valid, true);
+  assert.strictEqual(guard.checkAndRecord('dev-c', 1, now + 2, now + 2).valid, true);
+  assert.strictEqual(guard.deviceStates.size, 2);
+  assert.strictEqual(guard.deviceStates.has('dev-a'), false);
+
+  // TTL eviction
+  assert.strictEqual(guard.check('dev-b', 1, now + 2000, now + 2000).valid, true);
+  guard.evictExpired(now + 2000);
+  assert.strictEqual(guard.deviceStates.size, 0);
+});
+
+test('Step 08: Tampered envelope with forged high packet_id does not poison replay guard', () => {
+  const sessionKey = Buffer.alloc(32, 0x5B);
+  const cipher = new EnvelopeCipher(sessionKey, { deviceId: 'phone-bob' });
+
+  const legit1 = cipher.encrypt({ type: 'HEARTBEAT_PING' }, { packetId: 1 });
+  cipher.decrypt(legit1);
+
+  // Attacker sends tampered packet claiming packet_id 10000
+  const forged = cipher.encrypt({ type: 'HEARTBEAT_PING' }, { packetId: 10000 });
+  const ctBuf = Buffer.from(forged.ciphertext, 'base64');
+  ctBuf[0] ^= 0xFF;
+  forged.ciphertext = ctBuf.toString('base64');
+
+  assert.throws(() => {
+    cipher.decrypt(forged);
+  }, /Authenticated decryption failed/);
+
+  // Legitimate packet_id 2 must still decrypt cleanly (window not poisoned to 10000)
+  const legit2 = cipher.encrypt({ type: 'HEARTBEAT_PING' }, { packetId: 2 });
+  assert.strictEqual(cipher.decrypt(legit2).packetId, 2);
+});
+
 console.log('\n================================================================');
 console.log(` RESULTS: ${passedTests} / ${totalTests} tests passed (${Math.round((passedTests / totalTests) * 100)}%)`);
 console.log('================================================================\n');

@@ -125,11 +125,11 @@ class EnvelopeCipher {
 
     const packetId = envelope.packet_id !== undefined ? envelope.packet_id : envelope.packetId;
     const timestamp = envelope.timestamp;
+    const devId = options.deviceId || this.deviceId;
 
-    // 2. Replay & clock drift check
+    // 2. Read-only replay & clock drift check (do NOT record before GCM tag verifies!)
     if (!options.skipReplayCheck && this.replayGuard) {
-      const devId = options.deviceId || this.deviceId;
-      const replayCheck = this.replayGuard.checkAndRecord(devId, packetId, timestamp);
+      const replayCheck = this.replayGuard.check(devId, packetId, timestamp);
       if (!replayCheck.valid) {
         throw new Error(`Replay protection rejected packet: ${replayCheck.reason}`);
       }
@@ -167,7 +167,12 @@ class EnvelopeCipher {
       throw new Error(`Authenticated decryption failed: ciphertext has been tampered with or tag mismatch (${err.message})`);
     }
 
-    // 5. Parse JSON payload
+    // 5. Commit packetId to replay state ONLY after AES-256-GCM authentication succeeded
+    if (!options.skipReplayCheck && this.replayGuard) {
+      this.replayGuard.record(devId, packetId);
+    }
+
+    // 6. Parse JSON payload
     let payload;
     const rawDecrypted = decryptedBuf.toString('utf8');
     try {

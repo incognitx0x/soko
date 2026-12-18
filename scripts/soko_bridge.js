@@ -895,8 +895,95 @@ const TRANSFERS_DIR = getSafeTransfersDir();
 // ------------------------------------------------------------------------------
 // Zero-Trust Security Engine & Threat Mitigations (docs/features/06-security-and-pairing.md)
 // ------------------------------------------------------------------------------
-let highestSeenPacketId = 0;
 const MAX_TIMESTAMP_DRIFT_MS = 60000; // ±60s clock drift window
+
+// Step 08: Isolated replay guards (replaces process-wide highestSeenPacketId)
+const encryptedReplayGuard = new ReplayGuard({
+  maxDriftMs: MAX_TIMESTAMP_DRIFT_MS,
+  maxEntries: 256,
+  entryTtlMs: null,
+});
+const authenticatedPlainReplayGuard = new ReplayGuard({
+  maxDriftMs: MAX_TIMESTAMP_DRIFT_MS,
+  maxEntries: 256,
+  entryTtlMs: null,
+});
+const ephemeralReplayGuard = new ReplayGuard({
+  maxDriftMs: MAX_TIMESTAMP_DRIFT_MS,
+  maxEntries: 128,
+  entryTtlMs: 2 * MAX_TIMESTAMP_DRIFT_MS,
+});
+let nextReplaySocketId = 0;
+
+function getSessionReplayScope(devRecord) {
+  if (!devRecord || !devRecord.sessionKey) return null;
+  const skHash = crypto.createHash('sha256').update(String(devRecord.sessionKey)).digest('hex').slice(0, 24);
+  const epoch = Number.isSafeInteger(devRecord.replayEpoch) && devRecord.replayEpoch > 0 ? devRecord.replayEpoch : 1;
+  return `${skHash}:e${epoch}`;
+}
+
+function resetDeviceReplayState(devRecord) {
+  const scope = getSessionReplayScope(devRecord);
+  if (!scope) return;
+  encryptedReplayGuard.resetDevice(`enc:${scope}`);
+  authenticatedPlainReplayGuard.resetDevice(`plain:${scope}`);
+}
+
+function clearAllReplayState() {
+  encryptedReplayGuard.clear();
+  authenticatedPlainReplayGuard.clear();
+}
+
+function deauthorizeSocket(client) {
+  if (!client || client.isLocalDesktop) return;
+  client.isAuthorized = false;
+  client.deviceId = null;
+  client.token = null;
+  client.envelopeCipher = null;
+  client.cipherSessionKey = null;
+  client.cipherEpoch = null;
+}
+
+function findValidTrustedDevice(presentedToken, presentedDeviceId) {
+  if (!presentedToken || typeof presentedToken !== 'string') return null;
+  let matchedDev = null;
+  let matchedId = presentedDeviceId;
+  if (presentedDeviceId && trustedDevices.has(presentedDeviceId)) {
+    const candidate = trustedDevices.get(presentedDeviceId);
+    if (candidate && candidate.token === presentedToken) {
+      matchedDev = candidate;
+    }
+  }
+  if (!matchedDev) {
+    for (const [id, dev] of trustedDevices.entries()) {
+      if (dev && dev.token === presentedToken) {
+        matchedDev = dev;
+        matchedId = id;
+        break;
+      }
+    }
+  }
+  if (!matchedDev) return null;
+  const validation = tokenManager.validateToken(presentedToken);
+  if (!validation.valid || validation.expired) return null;
+  return { device: matchedDev, deviceId: matchedId };
+}
+
+function deleteTrustedDeviceAndAliases(deviceId) {
+  const target = trustedDevices.get(deviceId);
+  if (!target) return false;
+  resetDeviceReplayState(target);
+  const sk = target.sessionKey;
+  trustedDevices.delete(deviceId);
+  if (sk) {
+    for (const [id, rec] of Array.from(trustedDevices.entries())) {
+      if (rec && rec.sessionKey === sk) {
+        trustedDevices.delete(id);
+      }
+    }
+  }
+  return true;
+}
 
 function generateRandomPin() {
   const p1 = Math.floor(100 + Math.random() * 900);
@@ -2986,11 +3073,11 @@ const CLI_WHITELIST = {
 };
 
 /**
- * Validates inbound packet framing, magic bytes, clock drift, and monotonic packet IDs
- * to prevent replay attacks and packet spoofing.
+ * Validates inbound packet framing, magic bytes, clock drift, and safe packetId format.
+ * Per-principal/device+epoch replay checks live in handleWsMessage (Step 08).
  */
 function validateInboundPacket(packet) {
-  if (!packet || typeof packet !== 'object') {
+  if (!packet || typeof packet !== 'object' || Array.isArray(packet)) {
     return { valid: false, reason: 'Malformed JSON packet structure' };
   }
 
@@ -3000,19 +3087,19 @@ function validateInboundPacket(packet) {
   }
 
   // 2. Clock skew / timestamp drift check (±60 seconds rule)
-  if (typeof packet.timestamp === 'number') {
+  if (packet.timestamp !== undefined) {
+    if (typeof packet.timestamp !== 'number' || !Number.isFinite(packet.timestamp) || packet.timestamp <= 0) {
+      return { valid: false, reason: 'INVALID_TIMESTAMP' };
+    }
     const drift = Math.abs(Date.now() - packet.timestamp);
     if (drift > MAX_TIMESTAMP_DRIFT_MS) {
       return { valid: false, reason: `Timestamp drift exceeded: ${drift}ms > ${MAX_TIMESTAMP_DRIFT_MS}ms` };
     }
   }
 
-  // 3. Monotonic sequence counter (Replay attack defense for unencrypted packets)
-  if (typeof packet.packetId === 'number' && !packet.encrypted) {
-    if (packet.packetId <= highestSeenPacketId && packet.packetType !== 'HEARTBEAT_PING' && packet.packetType !== 'COMPANION_ANNOUNCE') {
-      return { valid: false, reason: `Replay detected: packetId ${packet.packetId} <= highest seen ${highestSeenPacketId}` };
-    }
-    highestSeenPacketId = Math.max(highestSeenPacketId, packet.packetId);
+  // 3. Validate packetId is a safe non-negative integer when provided
+  if (packet.packetId !== undefined && (!Number.isSafeInteger(packet.packetId) || packet.packetId < 0)) {
+    return { valid: false, reason: 'INVALID_PACKET_ID' };
   }
 
   return { valid: true };
@@ -3591,6 +3678,9 @@ function isSocketOpen(socket) {
 function cleanupWsClient(ws, logDisconnect = false) {
   if (!ws || ws._sokoCleaned) return;
   ws._sokoCleaned = true;
+  if (ws._replayId !== undefined) {
+    ephemeralReplayGuard.resetDevice(`sock:${ws._replayId}`);
+  }
   removeStreamSubscriber(null, ws);
   activeClients.delete(ws);
   if (logDisconnect) {
@@ -3832,6 +3922,7 @@ function createWebSocketServer(server, scheme = 'http') {
         ws.connectedAt = Date.now();
         ws.lastSeen = Date.now();
         ws.isAlive = true;
+        ws._replayId = ++nextReplaySocketId;
 
         ws.on('pong', () => {
           ws.isAlive = true;
@@ -3926,50 +4017,80 @@ function createWebSocketServer(server, scheme = 'http') {
 function handleWsMessage(socket, messageStr) {
   try {
     let packet = JSON.parse(messageStr);
+    // Local trust flag — NEVER read from client-supplied JSON (prevents _replayChecked spoofing)
+    let replayChecked = false;
 
-    // End-to-End Encryption Layer: Decrypt ENCRYPTED_PACKET transparently
+    // End-to-End Encryption Layer: Decrypt ENCRYPTED_PACKET only for the authenticated socket's own device.
+    // Step 08: Never fall back to packet.deviceId or global pairedDevice.id, and share replay state per device+epoch
+    // so reconnecting cannot reset replay protection.
     if (packet.packetType === 'ENCRYPTED_PACKET' || packet.packet_type === 'ENCRYPTED_PACKET') {
-      const devId = socket.deviceId || packet.deviceId;
-      let devRecord = devId ? trustedDevices.get(devId) : null;
-      if (!devRecord && socket.token) {
-        devRecord = trustStore.findByToken(socket.token);
-      }
-      if (!devRecord && pairedDevice && pairedDevice.id) {
-        devRecord = trustedDevices.get(pairedDevice.id);
+      if (!socket.isAuthorized || !socket.deviceId || !socket.token) {
+        console.warn('[Security Alert] Rejected ENCRYPTED_PACKET from unauthenticated socket');
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { error: 'DECRYPTION_FAILED', message: 'Authenticated paired session required for ENCRYPTED_PACKET' },
+        });
+        return;
       }
 
-      if (devRecord && devRecord.sessionKey) {
-        try {
-          if (!socket.envelopeCipher || socket.cipherSessionKey !== devRecord.sessionKey) {
-            socket.envelopeCipher = new EnvelopeCipher(devRecord.sessionKey, { deviceId: devId || 'socket-peer' });
-            socket.cipherSessionKey = devRecord.sessionKey;
-          }
-          const decrypted = socket.envelopeCipher.decrypt(packet);
-          packet = {
-            magic: packet.magic || 'SK',
-            version: packet.version || 1,
-            packetId: decrypted.packetId,
-            timestamp: decrypted.timestamp,
-            packetType: decrypted.innerType || (decrypted.payload && (decrypted.payload.type || decrypted.payload.packetType)) || 'DECRYPTED_PAYLOAD',
-            payload: decrypted.payload,
-            token: socket.token || devRecord.token,
-            deviceId: devId || devRecord.id,
-            encrypted: true,
-          };
-        } catch (decErr) {
-          console.warn(`[Security Alert] Decryption failed for incoming ENCRYPTED_PACKET: ${decErr.message}`);
-          sendWsPacket(socket, {
-            magic: 'SK',
-            version: 1,
-            packetId: Date.now(),
-            timestamp: Date.now(),
-            packetType: 'SECURITY_ALERT',
-            payload: { error: 'DECRYPTION_FAILED', message: decErr.message },
+      const devRecord = trustedDevices.get(socket.deviceId);
+      const tokenValidation = tokenManager.validateToken(socket.token);
+      if (!devRecord || !devRecord.sessionKey || devRecord.token !== socket.token || tokenValidation.expired) {
+        console.warn('[Security Alert] Rejected ENCRYPTED_PACKET: session key missing or token invalidated/expired');
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { error: 'DECRYPTION_FAILED', message: 'Invalid or expired encrypted session' },
+        });
+        return;
+      }
+
+      const scope = getSessionReplayScope(devRecord);
+      const epoch = Number.isSafeInteger(devRecord.replayEpoch) && devRecord.replayEpoch > 0 ? devRecord.replayEpoch : 1;
+      try {
+        if (
+          !socket.envelopeCipher ||
+          socket.cipherSessionKey !== devRecord.sessionKey ||
+          socket.cipherEpoch !== epoch
+        ) {
+          socket.envelopeCipher = new EnvelopeCipher(devRecord.sessionKey, {
+            replayGuard: encryptedReplayGuard,
+            deviceId: `enc:${scope}`,
           });
-          return;
+          socket.cipherSessionKey = devRecord.sessionKey;
+          socket.cipherEpoch = epoch;
         }
-      } else {
-        console.warn('[Security Alert] Received ENCRYPTED_PACKET from unauthenticated socket (no session key found)');
+        const decrypted = socket.envelopeCipher.decrypt(packet);
+        packet = {
+          magic: packet.magic || 'SK',
+          version: packet.version || 1,
+          packetId: decrypted.packetId,
+          timestamp: decrypted.timestamp,
+          packetType: decrypted.innerType || (decrypted.payload && (decrypted.payload.type || decrypted.payload.packetType)) || 'DECRYPTED_PAYLOAD',
+          payload: decrypted.payload,
+          token: socket.token,
+          deviceId: socket.deviceId,
+          encrypted: true,
+        };
+        replayChecked = true;
+      } catch (decErr) {
+        console.warn(`[Security Alert] Decryption failed for incoming ENCRYPTED_PACKET: ${decErr.message}`);
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { error: 'DECRYPTION_FAILED', message: decErr.message },
+        });
+        return;
       }
     }
 
@@ -3981,7 +4102,7 @@ function handleWsMessage(socket, messageStr) {
       if (!packet.packetId) packet.packetId = Date.now();
     }
 
-    // Security Gate: Check framing, magic bytes, clock drift, and monotonic nonces
+    // Security Gate: Check framing, magic bytes, clock drift, and safe packetId
     const sec = validateInboundPacket(packet);
     if (!sec.valid) {
       console.warn(`[Security Alert] Inbound WebSocket packet rejected: ${sec.reason}`);
@@ -3994,6 +4115,81 @@ function handleWsMessage(socket, messageStr) {
         payload: { error: sec.reason },
       });
       return;
+    }
+
+    // Step 08: Isolated per-principal/device+epoch replay protection for unencrypted packets
+    const REPLAY_EXEMPT_TYPES = new Set([
+      'HEARTBEAT_PING',
+      'COMPANION_ANNOUNCE',
+      'COMPANION_DISCONNECT',
+      'DISCONNECT',
+    ]);
+    if (!replayChecked && !REPLAY_EXEMPT_TYPES.has(packet.packetType)) {
+      if (!Number.isSafeInteger(packet.packetId) || packet.packetId < 0) {
+        console.warn(`[Security Alert] Missing or invalid packetId for non-exempt ${packet.packetType}`);
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { error: 'INVALID_PACKET_ID' },
+        });
+        return;
+      }
+      if (typeof packet.timestamp !== 'number' || !Number.isFinite(packet.timestamp) || packet.timestamp <= 0) {
+        console.warn(`[Security Alert] Missing or invalid timestamp for non-exempt ${packet.packetType}`);
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { error: 'INVALID_TIMESTAMP' },
+        });
+        return;
+      }
+
+      const effectiveTimestamp = packet.timestamp;
+      const pktToken = packet.token || (packet.payload && packet.payload.token);
+      const pktDeviceId = packet.deviceId || (packet.payload && packet.payload.deviceId);
+      let guard = null;
+      let replayKey = null;
+
+      if (socket.isAuthorized && socket.deviceId && socket.token) {
+        const authDev = trustedDevices.get(socket.deviceId);
+        if (authDev && authDev.token === socket.token && !tokenManager.validateToken(socket.token).expired) {
+          guard = authenticatedPlainReplayGuard;
+          replayKey = `plain:${getSessionReplayScope(authDev)}`;
+        }
+      } else if (!socket.isAuthorized && pktToken) {
+        const matched = findValidTrustedDevice(pktToken, pktDeviceId);
+        if (matched) {
+          guard = authenticatedPlainReplayGuard;
+          replayKey = `plain:${getSessionReplayScope(matched.device)}`;
+        }
+      }
+
+      if (!guard && !socket.isLocalDesktop) {
+        guard = ephemeralReplayGuard;
+        replayKey = `sock:${socket._replayId || 0}`;
+      }
+
+      if (guard && replayKey) {
+        const replayResult = guard.checkAndRecord(replayKey, packet.packetId, effectiveTimestamp);
+        if (!replayResult.valid) {
+          console.warn(`[Security Alert] Replay rejected (${replayResult.reason}) for ${packet.packetType}`);
+          sendWsPacket(socket, {
+            magic: 'SK',
+            version: 1,
+            packetId: Date.now(),
+            timestamp: Date.now(),
+            packetType: 'SECURITY_ALERT',
+            payload: { error: replayResult.reason },
+          });
+          return;
+        }
+      }
     }
 
     // Update socket activity timestamp
@@ -4189,6 +4385,7 @@ function handleWsMessage(socket, messageStr) {
 
         socket.isAuthorized = true;
         socket.deviceId = matchedDevId;
+        socket.token = token;
         socket.deviceName = trusted.name || packet.payload?.deviceName;
         if (!pairedDevice) {
           pairedDevice = {
@@ -4362,21 +4559,12 @@ function handleWsMessage(socket, messageStr) {
           if (pending.socket && isSocketOpen(pending.socket)) {
             matchedSockets.add(pending.socket);
           }
+          // Only match the socket that actually submitted this pairing request (proven PIN possession),
+          // or an already-authorized socket belonging to the exact same deviceId.
+          // Never match unauthenticated sockets by self-claimed deviceId, IP, or sole-client fallback.
           for (const client of activeClients) {
-            if (!client.isLocalDesktop) {
-              const clientIp = normalizeIp(client.remoteAddress);
-              if (
-                (client.deviceId && (client.deviceId === pending.deviceId || client.deviceId === deviceId)) ||
-                (normPendingIp && clientIp === normPendingIp)
-              ) {
-                matchedSockets.add(client);
-              }
-            }
-          }
-          if (matchedSockets.size === 0) {
-            const remoteClients = Array.from(activeClients).filter((c) => !c.isLocalDesktop);
-            if (remoteClients.length === 1) {
-              matchedSockets.add(remoteClients[0]);
+            if (!client.isLocalDesktop && client.isAuthorized && client.deviceId && client.deviceId === pending.deviceId) {
+              matchedSockets.add(client);
             }
           }
 
@@ -4387,12 +4575,20 @@ function handleWsMessage(socket, messageStr) {
             compSocket.token = pending.token;
           }
 
+          const prevPrimary = trustedDevices.get(pending.deviceId);
+          const prevAlias = deviceId && deviceId !== pending.deviceId ? trustedDevices.get(deviceId) : null;
+          if (prevPrimary) resetDeviceReplayState(prevPrimary);
+          if (prevAlias) resetDeviceReplayState(prevAlias);
+          const nextEpoch = Math.max(prevPrimary?.replayEpoch || 0, prevAlias?.replayEpoch || 0) + 1;
+          const nextSessionKey = pending.sessionKey || crypto.randomBytes(32).toString('hex');
+
           trustedDevices.set(pending.deviceId, {
             name: pending.deviceName,
             model: pending.model,
             token: pending.token,
             refreshToken: pending.refreshToken,
-            sessionKey: pending.sessionKey || crypto.randomBytes(32).toString('hex'),
+            sessionKey: nextSessionKey,
+            replayEpoch: nextEpoch,
             expiresAt: pending.expiresAt,
             pairedAt: Date.now(),
           });
@@ -4402,10 +4598,16 @@ function handleWsMessage(socket, messageStr) {
               model: pending.model,
               token: pending.token,
               refreshToken: pending.refreshToken,
-              sessionKey: pending.sessionKey || crypto.randomBytes(32).toString('hex'),
+              sessionKey: nextSessionKey,
+              replayEpoch: nextEpoch,
               expiresAt: pending.expiresAt,
               pairedAt: Date.now(),
             });
+          }
+          for (const compSocket of matchedSockets) {
+            compSocket.envelopeCipher = null;
+            compSocket.cipherSessionKey = null;
+            compSocket.cipherEpoch = null;
           }
           saveTrustStore(trustedDevices);
 
@@ -4437,7 +4639,7 @@ function handleWsMessage(socket, messageStr) {
                 paired: true,
                 token: pending.token,
                 refreshToken: pending.refreshToken,
-                sessionKey: pending.sessionKey,
+                sessionKey: nextSessionKey,
                 expiresAt: pending.expiresAt,
                 certFingerprint: tlsEngine.getFingerprint(),
                 deviceId: pending.deviceId,
@@ -4486,26 +4688,27 @@ function handleWsMessage(socket, messageStr) {
     if (packet.packetType === 'UNPAIR_REQUEST') {
       const deviceId = packet.payload?.deviceId || socket.deviceId || (pairedDevice ? pairedDevice.id : null);
       if (deviceId && trustedDevices.has(deviceId)) {
-        trustedDevices.delete(deviceId);
+        deleteTrustedDeviceAndAliases(deviceId);
         saveTrustStore(trustedDevices);
         console.log(`[Security] Unpaired device: ${deviceId}`);
       }
       if (packet.payload?.forget || socket.isLocalDesktop) {
         if (deviceId && trustedDevices.has(deviceId)) {
-          trustedDevices.delete(deviceId);
+          deleteTrustedDeviceAndAliases(deviceId);
         } else {
+          clearAllReplayState();
           trustedDevices.clear();
         }
         saveTrustStore(trustedDevices);
         console.log('[Security] Cleared trust store credentials on unpair/forget.');
       }
-      socket.isAuthorized = socket.isLocalDesktop;
+      deauthorizeSocket(socket);
       pairedDevice = null;
 
       // De-authorize and notify all remote client sockets
       for (const client of activeClients) {
         if (!client.isLocalDesktop) {
-          client.isAuthorized = false;
+          deauthorizeSocket(client);
           sendWsPacket(client, {
             magic: 'SK',
             version: 1,
@@ -4572,6 +4775,7 @@ function handleWsMessage(socket, messageStr) {
       const rotateResult = tokenManager.rotateToken(refreshToken, deviceId);
       if (rotateResult.success) {
         socket.isAuthorized = true;
+        socket.deviceId = rotateResult.deviceId;
         socket.token = rotateResult.token;
         console.log(`[Security] Successfully rotated token for device: ${rotateResult.deviceId}`);
         sendWsPacket(socket, {
@@ -4620,9 +4824,10 @@ function handleWsMessage(socket, messageStr) {
         return;
       }
       const count = tokenManager.revokeAllSessions();
+      clearAllReplayState();
       for (const client of activeClients) {
         if (!client.isLocalDesktop) {
-          client.isAuthorized = false;
+          deauthorizeSocket(client);
           sendWsPacket(client, {
             magic: 'SK',
             version: 1,
@@ -4980,24 +5185,14 @@ function handleWsMessage(socket, messageStr) {
       socket.deviceModel = packet.payload?.model;
       const token = packet.payload?.token;
 
-      // Only authorize if valid token exists in trustedDevices!
-      let matchedDev = null;
-      let matchedId = devId;
-      if (token && devId && trustedDevices.has(devId) && trustedDevices.get(devId).token === token) {
-        matchedDev = trustedDevices.get(devId);
-      } else if (token) {
-        for (const [id, dev] of trustedDevices.entries()) {
-          if (dev && dev.token === token) {
-            matchedDev = dev;
-            matchedId = id;
-            break;
-          }
-        }
-      }
-
-      if (matchedDev) {
+      // Only authorize if valid non-expired token exists in trustedDevices!
+      const matched = findValidTrustedDevice(token, devId);
+      if (matched) {
+        const matchedDev = matched.device;
+        const matchedId = matched.deviceId;
         socket.isAuthorized = true;
         socket.deviceId = matchedId;
+        socket.token = token;
         pairedDevice = {
           id: matchedId,
           name: packet.payload?.deviceName || matchedDev.name || 'Mobile Companion (Android)',
@@ -5571,12 +5766,20 @@ const serverHandler = (req, res) => {
           pendingPairRequests.delete(deviceId);
         }
 
+        const prevPrimary = trustedDevices.get(finalDeviceId);
+        const prevAlias = deviceId !== finalDeviceId ? trustedDevices.get(deviceId) : null;
+        if (prevPrimary) resetDeviceReplayState(prevPrimary);
+        if (prevAlias) resetDeviceReplayState(prevAlias);
+        const nextEpoch = Math.max(prevPrimary?.replayEpoch || 0, prevAlias?.replayEpoch || 0) + 1;
+        const nextSessionKey = pending.sessionKey || crypto.randomBytes(32).toString('hex');
+
         trustedDevices.set(finalDeviceId, {
           name: finalDeviceName,
           model: finalModel,
           token,
           refreshToken: pending.refreshToken,
-          sessionKey: pending.sessionKey || crypto.randomBytes(32).toString('hex'),
+          sessionKey: nextSessionKey,
+          replayEpoch: nextEpoch,
           expiresAt: pending.expiresAt,
           pairedAt: Date.now(),
         });
@@ -5586,7 +5789,8 @@ const serverHandler = (req, res) => {
             model: finalModel,
             token,
             refreshToken: pending.refreshToken,
-            sessionKey: pending.sessionKey || crypto.randomBytes(32).toString('hex'),
+            sessionKey: nextSessionKey,
+            replayEpoch: nextEpoch,
             expiresAt: pending.expiresAt,
             pairedAt: Date.now(),
           });
@@ -5600,23 +5804,11 @@ const serverHandler = (req, res) => {
           matchedSockets.add(pending.socket);
         }
 
+        // Only match the socket that actually submitted this pairing request (proven PIN possession),
+        // or an already-authorized socket belonging to the exact same finalDeviceId.
         for (const client of activeClients) {
-          if (!client.isLocalDesktop) {
-            const clientIp = normalizeIp(client.remoteAddress);
-            if (
-              (client.deviceId && (client.deviceId === finalDeviceId || client.deviceId === deviceId)) ||
-              (normPendingIp && clientIp === normPendingIp) ||
-              (normBodyIp && clientIp === normBodyIp)
-            ) {
-              matchedSockets.add(client);
-            }
-          }
-        }
-
-        if (matchedSockets.size === 0) {
-          const remoteClients = Array.from(activeClients).filter((c) => !c.isLocalDesktop);
-          if (remoteClients.length === 1) {
-            matchedSockets.add(remoteClients[0]);
+          if (!client.isLocalDesktop && client.isAuthorized && client.deviceId && client.deviceId === finalDeviceId) {
+            matchedSockets.add(client);
           }
         }
 
@@ -5625,6 +5817,9 @@ const serverHandler = (req, res) => {
           companionSocket.deviceId = finalDeviceId;
           companionSocket.deviceName = finalDeviceName;
           companionSocket.token = token;
+          companionSocket.envelopeCipher = null;
+          companionSocket.cipherSessionKey = null;
+          companionSocket.cipherEpoch = null;
           sendWsPacket(companionSocket, {
             magic: 'SK',
             version: 1,
@@ -5636,7 +5831,7 @@ const serverHandler = (req, res) => {
               paired: true,
               token,
               refreshToken: pending.refreshToken,
-              sessionKey: pending.sessionKey || (trustedDevices.get(finalDeviceId) && trustedDevices.get(finalDeviceId).sessionKey) || crypto.randomBytes(32).toString('hex'),
+              sessionKey: nextSessionKey,
               expiresAt: pending.expiresAt,
               certFingerprint: tlsEngine.getFingerprint(),
               deviceId: finalDeviceId,
@@ -5700,6 +5895,7 @@ const serverHandler = (req, res) => {
       try { body = JSON.parse(bodyStr || '{}'); } catch {}
       const targetDevId = body.deviceId || (pairedDevice && pairedDevice.id) || null;
       pairedDevice = null;
+      clearAllReplayState();
       trustedDevices.clear();
       saveTrustStore(trustedDevices);
       console.log('[Security] Desktop unpaired and cleared trust store.');
@@ -5707,7 +5903,7 @@ const serverHandler = (req, res) => {
       // De-authorize and notify all remote client sockets
       for (const client of activeClients) {
         if (!client.isLocalDesktop) {
-          client.isAuthorized = false;
+          deauthorizeSocket(client);
           sendWsPacket(client, {
             magic: 'SK',
             version: 1,
@@ -6030,9 +6226,10 @@ const serverHandler = (req, res) => {
     }
 
     const count = tokenManager.revokeAllSessions();
+    clearAllReplayState();
     for (const client of activeClients) {
       if (!client.isLocalDesktop) {
-        client.isAuthorized = false;
+        deauthorizeSocket(client);
         sendWsPacket(client, {
           magic: 'SK',
           version: 1,
@@ -6089,7 +6286,7 @@ const serverHandler = (req, res) => {
         const data = body ? JSON.parse(body) : {};
         const deviceId = data.deviceId;
         if (deviceId && trustedDevices.has(deviceId)) {
-          trustedDevices.delete(deviceId);
+          deleteTrustedDeviceAndAliases(deviceId);
           saveTrustStore(trustedDevices);
           console.log(`[Security] Device unpaired via HTTP: ${deviceId}`);
         }
@@ -6100,7 +6297,7 @@ const serverHandler = (req, res) => {
         // De-authorize and notify all remote client sockets
         for (const client of activeClients) {
           if (!client.isLocalDesktop && (!deviceId || client.deviceId === deviceId)) {
-            client.isAuthorized = false;
+            deauthorizeSocket(client);
             sendWsPacket(client, {
               magic: 'SK',
               version: 1,

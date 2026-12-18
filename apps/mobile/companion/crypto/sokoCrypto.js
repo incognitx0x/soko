@@ -10,9 +10,19 @@
   'use strict';
 
   let activeSessionKey = null;
+  let activeSessionKeyHex = null;
   let activeReplaySequence = 0;
   const seenPacketIds = new Set();
+  const MAX_SEEN_PACKET_IDS = 1024;
   const MAX_DRIFT_MS = 60 * 1000;
+
+  function bytesToHex(bytes) {
+    let out = '';
+    for (let i = 0; i < bytes.length; i++) {
+      out += bytes[i].toString(16).padStart(2, '0');
+    }
+    return out;
+  }
 
   function bufferToBase64(buf) {
     const bytes = new Uint8Array(buf);
@@ -62,6 +72,8 @@
           keyBytes = rawKey;
         }
 
+        const keyHex = bytesToHex(keyBytes);
+        const keyChanged = keyHex !== activeSessionKeyHex;
         activeSessionKey = await window.crypto.subtle.importKey(
           'raw',
           keyBytes,
@@ -69,6 +81,13 @@
           false,
           ['encrypt', 'decrypt']
         );
+        // Only reset replay state when the session key actually changes (new pairing epoch),
+        // never on reconnect/reload with the exact same key.
+        if (keyChanged) {
+          activeSessionKeyHex = keyHex;
+          seenPacketIds.clear();
+          activeReplaySequence = 0;
+        }
         return true;
       } catch (err) {
         console.warn('[SokoCrypto] Failed importing session key:', err);
@@ -78,6 +97,7 @@
 
     clearSessionKey() {
       activeSessionKey = null;
+      activeSessionKeyHex = null;
       seenPacketIds.clear();
       activeReplaySequence = 0;
     },
@@ -154,17 +174,22 @@
       const packetId = envelope.packet_id !== undefined ? envelope.packet_id : envelope.packetId;
       const timestamp = envelope.timestamp;
 
-      // Replay drift check
+      if (!Number.isSafeInteger(packetId) || packetId < 0) {
+        throw new Error('Invalid packetId in envelope');
+      }
+      if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || timestamp <= 0) {
+        throw new Error('Invalid timestamp in envelope');
+      }
+
+      // Read-only replay drift and duplicate check (never mutate before GCM tag verifies!)
       const drift = Math.abs(Date.now() - timestamp);
       if (drift > MAX_DRIFT_MS) {
         throw new Error(`Packet timestamp drift exceeded limit: ${drift}ms`);
       }
 
-      // Replay duplicate check
       if (seenPacketIds.has(packetId)) {
         throw new Error(`Duplicate packet replay detected: ID ${packetId}`);
       }
-      seenPacketIds.add(packetId);
 
       const iv = new Uint8Array(base64ToBuffer(envelope.nonce));
       const tag = new Uint8Array(base64ToBuffer(envelope.tag));
@@ -188,6 +213,13 @@
         activeSessionKey,
         full
       );
+
+      // Commit packetId only after AES-GCM authentication succeeds (with bounded set size)
+      if (seenPacketIds.size >= MAX_SEEN_PACKET_IDS) {
+        const oldest = seenPacketIds.values().next().value;
+        if (oldest !== undefined) seenPacketIds.delete(oldest);
+      }
+      seenPacketIds.add(packetId);
 
       const rawJson = new TextDecoder().decode(decryptedBuf);
       let payload;

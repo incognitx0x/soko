@@ -92,6 +92,7 @@ class TrustStore {
       token,
       refreshToken,
       sessionKey,
+      replayEpoch: Number.isSafeInteger(record.replayEpoch) && record.replayEpoch > 0 ? record.replayEpoch : 1,
       createdAt,
       pairedAt,
       expiresAt,
