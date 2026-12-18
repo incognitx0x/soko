@@ -223,6 +223,10 @@ async function runTests() {
     const resRetry = await request('POST', '/api/transfer/retry');
     assert(resRetry.status === 200, 'POST /api/transfer/retry successfully restarts session');
     assert(resRetry.data.status === 'active', 'Transfer state resumed to active');
+
+    // Cleanly cancel simulated retry before starting real uploads (Step 09 rejects overlapping transfers with 409)
+    const resCleanupCancel = await request('POST', '/api/transfer/cancel');
+    assert(resCleanupCancel.status === 200, 'Simulated transfer cancelled cleanly before real uploads');
   } catch (err) {
     assert(false, `File transfer flow check failed: ${err.message}`);
   }
