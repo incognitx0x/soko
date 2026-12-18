@@ -13,8 +13,16 @@
  */
 
 const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 
 const DAY_MS = 86_400_000;
+const UPLOAD_TEMP_RE = /^\.soko-tmp-[a-zA-Z0-9_-]+\.part$/;
+const MAX_COLLISION_ATTEMPTS = 1000;
+const MAX_FILENAME_BYTES = 240; // Leave headroom under 255-byte NAME_MAX on POSIX/NTFS
+const LINK_FALLBACK_CODES = new Set(['EXDEV', 'EPERM', 'ENOSYS', 'ENOTSUP', 'EINVAL']);
+const DOS_RESERVED_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
 
 const HARD_LIMITS = Object.freeze({
   MAX_UPLOAD_BYTES: 512 * 1024 * 1024, // 512 MiB
@@ -356,12 +364,197 @@ function createUploadAdmissionController(policy = resolveUploadPolicy(), nowFn =
   };
 }
 
+/**
+ * Ensures transfersDir exists, is a directory, and is not itself a symlink.
+ * Returns the canonical realpath for safe containment checks.
+ */
+function ensureSafeTransfersDir(transfersDir) {
+  fs.mkdirSync(transfersDir, { recursive: true });
+  const stat = fs.lstatSync(transfersDir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    const err = new Error('Transfer directory must be a real directory, not a symlink.');
+    err.code = 'UNSAFE_TRANSFERS_DIR';
+    throw err;
+  }
+  return fs.realpathSync(transfersDir);
+}
+
+/**
+ * Opens a unique, private (0600), no-follow temp file inside transfersDir.
+ */
+function openUniqueTempFile(transfersDir, transferId) {
+  const realTransfersDir = ensureSafeTransfersDir(transfersDir);
+  const safeId = String(transferId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!safeId) {
+    throw new Error('Invalid transferId for temp file creation');
+  }
+  const partFilename = `.soko-tmp-${safeId}.part`;
+  const partPath = path.join(realTransfersDir, partFilename);
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0);
+  const fd = fs.openSync(partPath, flags, 0o600);
+  try {
+    const writeStream = fs.createWriteStream('', { fd, autoClose: true });
+    return { fd, partFilename, partPath, writeStream, realTransfersDir };
+  } catch (err) {
+    try { fs.closeSync(fd); } catch {}
+    try { fs.unlinkSync(partPath); } catch {}
+    throw err;
+  }
+}
+
+/**
+ * Generates regex-safe, URL-safe, NAME_MAX-safe collision candidate names:
+ * attempt 0 -> "report.pdf", attempt 1 -> "report-1.pdf", etc.
+ */
+function buildCollisionCandidateName(cleanFilename, attempt) {
+  if (typeof attempt === 'number' && attempt <= 0) return cleanFilename;
+  const suffix = `-${attempt}`;
+  const ext = path.extname(cleanFilename);
+  let stem = cleanFilename.slice(0, cleanFilename.length - ext.length);
+  if (!stem) {
+    stem = 'file';
+  }
+  // Truncate stem (UTF-8 byte-safe) so stem + suffix + ext fits inside MAX_FILENAME_BYTES
+  const extBytes = Buffer.byteLength(ext, 'utf8');
+  const suffixBytes = Buffer.byteLength(suffix, 'utf8');
+  const maxStemBytes = Math.max(1, MAX_FILENAME_BYTES - extBytes - suffixBytes);
+  while (Buffer.byteLength(stem, 'utf8') > maxStemBytes && stem.length > 1) {
+    stem = stem.slice(0, -1);
+  }
+  // Avoid trailing dot before extension becoming ambiguous
+  stem = stem.replace(/\.+$/, '') || 'file';
+  if (DOS_RESERVED_RE.test(stem.split('.')[0])) {
+    stem = `file-${stem}`;
+  }
+  return `${stem}${suffix}${ext}`;
+}
+
+/**
+ * Race-safely publishes partPath into transfersDir without ever silently overwriting
+ * an existing file or following a symlink. Sets 0o644 non-executable mode before publish.
+ *
+ * Uses atomic fs.linkSync + fs.unlinkSync (fails with EEXIST on existing files and
+ * dangling symlinks). Falls back to COPYFILE_EXCL only when hard links are unsupported.
+ */
+function finalizeUploadedFileSafe(partPath, transfersDir, cleanFilename, options = {}) {
+  const fsImpl = options.fsImpl || fs;
+  const realTransfersDir = ensureSafeTransfersDir(transfersDir);
+
+  const tmpStat = fsImpl.lstatSync(partPath);
+  if (tmpStat.isSymbolicLink() || !tmpStat.isFile()) {
+    const err = new Error('Upload temporary file is not a regular file.');
+    err.code = 'UNSAFE_TEMP_FILE';
+    throw err;
+  }
+
+  // Enforce non-executable permissions BEFORE linking into final directory
+  try { fsImpl.chmodSync(partPath, 0o644); } catch {}
+
+  const publishOnce = (candidatePath) => {
+    try {
+      fsImpl.linkSync(partPath, candidatePath);
+      try { fsImpl.unlinkSync(partPath); } catch {}
+      return true;
+    } catch (err) {
+      if (err && err.code === 'EEXIST') return false;
+      if (!err || !LINK_FALLBACK_CODES.has(err.code)) throw err;
+
+      // Fallback for filesystems without hard-link support (e.g. FAT32/exFAT/EXDEV).
+      // Use O_EXCL | O_NOFOLLOW open so we never unlink or overwrite a pre-existing file on error.
+      const dstFlags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0);
+      let dstFd;
+      try {
+        dstFd = fsImpl.openSync(candidatePath, dstFlags, 0o644);
+      } catch (openErr) {
+        if (openErr && openErr.code === 'EEXIST') return false;
+        throw openErr;
+      }
+      try {
+        const buf = fsImpl.readFileSync(partPath);
+        fsImpl.writeFileSync(dstFd, buf);
+      } catch (copyErr) {
+        try { fsImpl.closeSync(dstFd); } catch {}
+        try { fsImpl.unlinkSync(candidatePath); } catch {}
+        throw copyErr;
+      }
+      try { fsImpl.closeSync(dstFd); } catch {}
+      try { fsImpl.chmodSync(candidatePath, 0o644); } catch {}
+      try { fsImpl.unlinkSync(partPath); } catch {}
+      return true;
+    }
+  };
+
+  for (let attempt = 0; attempt <= MAX_COLLISION_ATTEMPTS; attempt++) {
+    const candidateName = buildCollisionCandidateName(cleanFilename, attempt);
+    const candidatePath = path.join(realTransfersDir, candidateName);
+    if (publishOnce(candidatePath)) {
+      return { finalFilename: candidateName, finalPath: candidatePath, collided: attempt > 0 };
+    }
+  }
+
+  // Final bounded random-suffix fallback if >1000 sequential collisions exist
+  for (let i = 0; i < 5; i++) {
+    const randSuffix = crypto.randomBytes(4).toString('hex');
+    const candidateName = buildCollisionCandidateName(cleanFilename, randSuffix);
+    const candidatePath = path.join(realTransfersDir, candidateName);
+    if (publishOnce(candidatePath)) {
+      return { finalFilename: candidateName, finalPath: candidatePath, collided: true };
+    }
+  }
+
+  const err = new Error('Unable to allocate a unique destination filename.');
+  err.code = 'COLLISION_EXHAUSTED';
+  throw err;
+}
+
+/**
+ * Removes orphaned `.soko-tmp-*.part` regular files left behind by prior crashes.
+ * Never removes symlinks, directories, or arbitrary user `*.part` files.
+ */
+function cleanupOrphanedUploadTemps(transfersDir) {
+  let removed = 0;
+  if (!fs.existsSync(transfersDir)) return removed;
+  let dirStat;
+  try {
+    dirStat = fs.lstatSync(transfersDir);
+  } catch {
+    return removed;
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return removed;
+
+  let entries = [];
+  try {
+    entries = fs.readdirSync(transfersDir);
+  } catch {
+    return removed;
+  }
+
+  for (const name of entries) {
+    if (!UPLOAD_TEMP_RE.test(name)) continue;
+    const fullPath = path.join(transfersDir, name);
+    try {
+      const stat = fs.lstatSync(fullPath);
+      if (!stat.isSymbolicLink() && stat.isFile()) {
+        fs.unlinkSync(fullPath);
+        removed++;
+      }
+    } catch {}
+  }
+  return removed;
+}
+
 module.exports = {
   HARD_LIMITS,
+  UPLOAD_TEMP_RE,
   readClampedPositiveInt,
   resolveUploadPolicy,
   parseStrictContentLength,
   validateUploadSha256,
   compareSha256TimingSafe,
   createUploadAdmissionController,
+  ensureSafeTransfersDir,
+  openUniqueTempFile,
+  buildCollisionCandidateName,
+  finalizeUploadedFileSafe,
+  cleanupOrphanedUploadTemps,
 };

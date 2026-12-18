@@ -1165,12 +1165,14 @@ class ConnectionManager {
         if (packet.payload) {
           const isCancel = packet.packetType === 'FILE_CANCEL' || packet.payload.status === 'cancelled';
           const isFailed = packet.packetType === 'FILE_FAILED' || packet.payload.status === 'failed';
+          const rawTotal = packet.payload.totalBytes;
+          const rawSpeed = packet.payload.speedBytesPerSec;
           const transfer: FileTransferStatus = {
             id: packet.payload.id || 'transfer-1',
             filename: packet.payload.filename || 'mobile-transfer.apk',
-            bytesDownloaded: packet.payload.bytesDownloaded || 0,
-            totalBytes: packet.payload.totalBytes || 52000000,
-            speedBytesPerSec: isCancel || isFailed ? 0 : (packet.payload.speedBytesPerSec || 42000000),
+            bytesDownloaded: typeof packet.payload.bytesDownloaded === 'number' && Number.isFinite(packet.payload.bytesDownloaded) ? packet.payload.bytesDownloaded : 0,
+            totalBytes: typeof rawTotal === 'number' && Number.isFinite(rawTotal) && rawTotal >= 0 ? rawTotal : 0,
+            speedBytesPerSec: isCancel || isFailed ? 0 : (typeof rawSpeed === 'number' && Number.isFinite(rawSpeed) && rawSpeed >= 0 ? rawSpeed : 0),
             percentage: isCancel || isFailed ? 0 : (packet.payload.percentage || 0),
             status: isCancel ? 'cancelled' : isFailed ? 'failed' : (packet.payload.status || 'active'),
             error: packet.payload.error,
@@ -1470,10 +1472,14 @@ class ConnectionManager {
     };
     this.sendPacket(packet);
 
-    // Also call REST cancel endpoint to ensure backend stream cleanup
+    // Also call REST cancel endpoint with explicit transferId to ensure backend stream cleanup
     try {
       const httpBase = this.bridgeUrl.replace(/^ws/, 'http');
-      fetch(`${httpBase}/api/transfer/cancel`, { method: 'POST' }).catch(() => {});
+      fetch(`${httpBase}/api/transfer/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transferId: id, id }),
+      }).catch(() => {});
     } catch {}
 
     const cancelledStatus: FileTransferStatus = {
@@ -1653,7 +1659,7 @@ class ConnectionManager {
         filename: file.name,
         bytesDownloaded: evt.loaded,
         totalBytes: evt.lengthComputable ? evt.total : totalBytes,
-        speedBytesPerSec: speed > 0 ? speed : 35000000,
+        speedBytesPerSec: speed >= 0 && Number.isFinite(speed) ? speed : 0,
         percentage: pct,
         status: 'active',
       };
@@ -1666,9 +1672,19 @@ class ConnectionManager {
       this.activeUploadXhr = null;
 
       if (xhr.status >= 200 && xhr.status < 300) {
+        let savedFilename = file.name;
+        let serverTransferId = transferId;
+        let savedSha256: string | undefined;
+        try {
+          const parsed = JSON.parse(xhr.responseText || '{}');
+          if (typeof parsed.filename === 'string' && parsed.filename) savedFilename = parsed.filename;
+          if (typeof parsed.id === 'string' && parsed.id) serverTransferId = parsed.id;
+          if (typeof parsed.sha256 === 'string' && parsed.sha256) savedSha256 = parsed.sha256;
+        } catch {}
+
         const completed: FileTransferStatus = {
-          id: transferId,
-          filename: file.name,
+          id: serverTransferId,
+          filename: savedFilename,
           bytesDownloaded: totalBytes,
           totalBytes,
           speedBytesPerSec: 0,
@@ -1679,11 +1695,12 @@ class ConnectionManager {
         this.transferListeners.forEach((l) => l(completed));
 
         this.addToTransferHistory({
-          id: transferId,
-          filename: file.name,
+          id: serverTransferId,
+          filename: savedFilename,
           totalBytes,
           direction: 'sent',
           status: 'completed',
+          sha256: savedSha256,
         });
         this.syncTransfersFromServer();
       } else {

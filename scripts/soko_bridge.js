@@ -38,6 +38,10 @@ const {
   validateUploadSha256,
   compareSha256TimingSafe,
   createUploadAdmissionController,
+  ensureSafeTransfersDir,
+  openUniqueTempFile,
+  finalizeUploadedFileSafe,
+  cleanupOrphanedUploadTemps,
 } = require('./upload_policy');
 const { WebSocketServer } = require('ws');
 
@@ -3121,10 +3125,18 @@ function sanitizeAndResolveUploadPath(rawFilename) {
     return null;
   }
 
-  // Always reduce filename to its safe basename to strictly eliminate directory traversal
-  const baseOnly = path.basename(rawFilename.replace(/\\/g, '/')).replace(/[^a-zA-Z0-9.\-_]/g, '');
+  // Always reduce filename to its safe basename to strictly eliminate directory traversal.
+  // Strip trailing dots/spaces (Windows Win32 aliasing) and disallowed chars.
+  const rawBase = path.basename(rawFilename.replace(/\\/g, '/')).replace(/[.\s]+$/, '');
+  const baseOnly = rawBase.replace(/[^a-zA-Z0-9.\-_]/g, '').replace(/\.+$/, '');
   if (!baseOnly || baseOnly === '..' || baseOnly.startsWith('.')) {
     console.warn(`[Security Alert] Sandbox escape or invalid filename blocked: ${rawFilename}`);
+    return null;
+  }
+
+  // Reject literal *.part names so user uploads cannot masquerade as hidden temp buffers
+  if (/\.part$/i.test(baseOnly)) {
+    console.warn(`[Security Alert] Reserved .part filename blocked: ${rawFilename}`);
     return null;
   }
 
@@ -3137,14 +3149,14 @@ function sanitizeAndResolveUploadPath(rawFilename) {
   }
 
   const finalPath = path.resolve(TRANSFERS_DIR, baseOnly);
-  const partPath = path.resolve(TRANSFERS_DIR, `${baseOnly}.part`);
+  const partPath = path.resolve(TRANSFERS_DIR, `.soko-tmp-${baseOnly}.part`);
 
-  // Strict sandbox containment check
+  // Strict sandbox containment check (case-insensitive on Windows/macOS)
   const resolvedTransfers = path.resolve(TRANSFERS_DIR);
-  const isWin = os.platform() === 'win32';
-  const normFinal = isWin ? finalPath.toLowerCase() : finalPath;
-  const normTransfers = isWin ? (resolvedTransfers + path.sep).toLowerCase() : (resolvedTransfers + path.sep);
-  const normTransfersExact = isWin ? resolvedTransfers.toLowerCase() : resolvedTransfers;
+  const foldCase = os.platform() === 'win32' || os.platform() === 'darwin';
+  const normFinal = foldCase ? finalPath.toLowerCase() : finalPath;
+  const normTransfers = foldCase ? (resolvedTransfers + path.sep).toLowerCase() : (resolvedTransfers + path.sep);
+  const normTransfersExact = foldCase ? resolvedTransfers.toLowerCase() : resolvedTransfers;
 
   if (!normFinal.startsWith(normTransfers) && normFinal !== normTransfersExact) {
     console.warn(`[Security Alert] Sandbox escape attempt blocked: ${rawFilename}`);
@@ -3152,6 +3164,25 @@ function sanitizeAndResolveUploadPath(rawFilename) {
   }
 
   return { cleanFilename: baseOnly, finalPath, partPath };
+}
+
+function resolveSafeExistingTransferPath(rawFilename) {
+  const pathInfo = sanitizeAndResolveUploadPath(rawFilename);
+  if (!pathInfo) return null;
+  try {
+    const realTransfersDir = ensureSafeTransfersDir(TRANSFERS_DIR);
+    const candidatePath = path.join(realTransfersDir, pathInfo.cleanFilename);
+    const stat = fs.lstatSync(candidatePath);
+    if (stat.isSymbolicLink() || !stat.isFile()) return null;
+    const realFinal = fs.realpathSync(candidatePath);
+    const foldCase = os.platform() === 'win32' || os.platform() === 'darwin';
+    const normFinal = foldCase ? realFinal.toLowerCase() : realFinal;
+    const normRoot = foldCase ? (realTransfersDir + path.sep).toLowerCase() : (realTransfersDir + path.sep);
+    if (!normFinal.startsWith(normRoot)) return null;
+    return { cleanFilename: pathInfo.cleanFilename, finalPath: realFinal };
+  } catch {
+    return null;
+  }
 }
 
 function getMimeType(filename) {
@@ -3465,11 +3496,14 @@ function openFileOrFolder(targetPath) {
   }
 }
 
-// Step 09: Bounded upload policy and synchronous admission/quota controller
+// Step 09/10: Bounded upload policy, admission controller, and isolated per-transfer map
 const UPLOAD_POLICY = resolveUploadPolicy(process.env);
 const uploadAdmission = createUploadAdmissionController(UPLOAD_POLICY);
 
-// Active Transfer State Tracker (Supports cancellation, cleanup, and retry)
+// Map<transferId, { id, ownerKey, isLoopbackOwner, deviceId, filename, partPath, writeStream, totalBytes, bytesTransferred, cancel }>
+const activeUploads = new Map();
+
+// Active simulated transfer state (kept separate from real concurrent uploads)
 let activeTransferSession = {
   id: null,
   filename: null,
@@ -3478,18 +3512,34 @@ let activeTransferSession = {
   partPath: null,
   totalBytes: 52000000,
   bytesTransferred: 0,
-  uploadActive: false,
-  onCancel: null,
+  ownerKey: 'loopback-desktop',
 };
 
-function cancelActiveTransfer(reason = 'Cancelled by user', broadcast = true) {
-  if (typeof activeTransferSession.onCancel === 'function') {
-    const handler = activeTransferSession.onCancel;
-    activeTransferSession.onCancel = null;
-    handler(reason, broadcast);
-    return;
+function resolveHttpAuthorizedOwner(req) {
+  const remoteIp = req && req.socket ? req.socket.remoteAddress : '';
+  const isLocal = (remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1')
+    && !(req && req.headers && req.headers['x-simulate-remote-ip']);
+  if (isLocal) {
+    return { deviceKey: 'loopback-desktop', isLoopback: true, deviceId: null };
   }
+  if (req && req._authDeviceId) {
+    return { deviceKey: `device:${req._authDeviceId}`, isLoopback: false, deviceId: req._authDeviceId };
+  }
+  return null;
+}
 
+function resolveWsAuthorizedOwner(socket) {
+  if (!socket) return null;
+  if (socket.isLocalDesktop) {
+    return { deviceKey: 'loopback-desktop', isLoopback: true, deviceId: null };
+  }
+  if (socket.isAuthorized && socket.deviceId) {
+    return { deviceKey: `device:${socket.deviceId}`, isLoopback: false, deviceId: socket.deviceId };
+  }
+  return null;
+}
+
+function cancelSimulatedTransfer(reason = 'Cancelled by user', broadcast = true) {
   if (activeTransferSession.timer) {
     clearInterval(activeTransferSession.timer);
     activeTransferSession.timer = null;
@@ -3502,7 +3552,6 @@ function cancelActiveTransfer(reason = 'Cancelled by user', broadcast = true) {
     activeTransferSession.writeStream = null;
   }
 
-  // Proper disk cleanup: remove temporary .part buffer immediately!
   if (activeTransferSession.partPath && fs.existsSync(activeTransferSession.partPath)) {
     try {
       fs.unlinkSync(activeTransferSession.partPath);
@@ -3513,7 +3562,7 @@ function cancelActiveTransfer(reason = 'Cancelled by user', broadcast = true) {
   }
 
   if (broadcast) {
-    const cancelledPacket = {
+    broadcastPacket({
       magic: 'SK',
       version: 1,
       packetId: Date.now(),
@@ -3525,9 +3574,7 @@ function cancelActiveTransfer(reason = 'Cancelled by user', broadcast = true) {
         status: 'cancelled',
         error: reason,
       },
-    };
-
-    broadcastPacket(cancelledPacket);
+    });
     console.log(`[Bridge Transfer] Transfer cancelled: ${reason}`);
   }
 
@@ -3535,15 +3582,122 @@ function cancelActiveTransfer(reason = 'Cancelled by user', broadcast = true) {
   activeTransferSession.filename = null;
   activeTransferSession.partPath = null;
   activeTransferSession.bytesTransferred = 0;
-  activeTransferSession.uploadActive = false;
-  activeTransferSession.onCancel = null;
 }
 
-function startSimulatedTransfer(filename = 'soko-v1.0.0-release.apk') {
-  if (activeTransferSession.uploadActive) {
+function cancelTransferForOwner(owner, requestedId, reason = 'Cancelled by user', broadcast = true) {
+  const targetId = typeof requestedId === 'string' && requestedId.trim() ? requestedId.trim() : null;
+
+  if (targetId) {
+    const upload = activeUploads.get(targetId);
+    if (upload) {
+      if (!owner.isLoopback && upload.ownerKey !== owner.deviceKey) {
+        return { ok: false, status: 403, code: 'FORBIDDEN_TRANSFER_OWNER', error: 'Not authorized to cancel another device\'s transfer.' };
+      }
+      upload.cancel(reason, broadcast);
+      return { ok: true, id: targetId, cancelled: 1 };
+    }
+    if (activeTransferSession.timer && activeTransferSession.id === targetId) {
+      if (!owner.isLoopback && activeTransferSession.ownerKey !== owner.deviceKey) {
+        return { ok: false, status: 403, code: 'FORBIDDEN_TRANSFER_OWNER', error: 'Not authorized to cancel another device\'s transfer.' };
+      }
+      cancelSimulatedTransfer(reason, broadcast);
+      return { ok: true, id: targetId, cancelled: 1 };
+    }
+    return { ok: false, status: 404, code: 'TRANSFER_NOT_FOUND', error: `Transfer not found: ${targetId}` };
+  }
+
+  // Omitted transferId: scope strictly to caller's own active transfer(s)
+  const ownedUploads = Array.from(activeUploads.values()).filter((u) => u.ownerKey === owner.deviceKey);
+  const ownedSim = activeTransferSession.timer && activeTransferSession.ownerKey === owner.deviceKey;
+  const ownedCount = ownedUploads.length + (ownedSim ? 1 : 0);
+
+  if (ownedCount === 1) {
+    if (ownedUploads.length === 1) {
+      ownedUploads[0].cancel(reason, broadcast);
+      return { ok: true, id: ownedUploads[0].id, cancelled: 1 };
+    }
+    const simId = activeTransferSession.id;
+    cancelSimulatedTransfer(reason, broadcast);
+    return { ok: true, id: simId, cancelled: 1 };
+  }
+
+  if (ownedCount === 0 && owner.isLoopback) {
+    const totalCount = activeUploads.size + (activeTransferSession.timer ? 1 : 0);
+    if (totalCount === 0) {
+      return { ok: true, id: null, cancelled: 0 };
+    }
+    if (totalCount === 1) {
+      if (activeUploads.size === 1) {
+        const sole = activeUploads.values().next().value;
+        sole.cancel(reason, broadcast);
+        return { ok: true, id: sole.id, cancelled: 1 };
+      }
+      const simId = activeTransferSession.id;
+      cancelSimulatedTransfer(reason, broadcast);
+      return { ok: true, id: simId, cancelled: 1 };
+    }
+    const activeTransferIds = Array.from(activeUploads.keys());
+    if (activeTransferSession.timer && activeTransferSession.id) activeTransferIds.push(activeTransferSession.id);
+    return {
+      ok: false,
+      status: 409,
+      code: 'TRANSFER_ID_REQUIRED',
+      error: 'Multiple transfers are active; specify transferId to cancel.',
+      activeTransferIds,
+    };
+  }
+
+  if (ownedCount > 1) {
+    const ids = ownedUploads.map((u) => u.id);
+    if (ownedSim && activeTransferSession.id) ids.push(activeTransferSession.id);
+    return {
+      ok: false,
+      status: 409,
+      code: 'TRANSFER_ID_REQUIRED',
+      error: 'Multiple transfers are active; specify transferId to cancel.',
+      activeTransferIds: ids,
+    };
+  }
+
+  return { ok: true, id: null, cancelled: 0 };
+}
+
+function cancelActiveTransfer(reason = 'Cancelled by user', broadcast = true) {
+  if (activeTransferSession.timer || activeTransferSession.writeStream || activeTransferSession.partPath) {
+    cancelSimulatedTransfer(reason, broadcast);
+    return;
+  }
+  if (activeUploads.size === 1) {
+    const sole = activeUploads.values().next().value;
+    sole.cancel(reason, broadcast);
+  }
+}
+
+function shutdownActiveTransfers(reason = 'Bridge shutting down') {
+  for (const upload of Array.from(activeUploads.values())) {
+    try {
+      upload.cancel(reason, true);
+    } catch {}
+  }
+  if (activeTransferSession.timer || activeTransferSession.writeStream || activeTransferSession.partPath) {
+    try {
+      cancelSimulatedTransfer(reason, true);
+    } catch {}
+  }
+}
+
+function startSimulatedTransfer(filename = 'soko-v1.0.0-release.apk', ownerKey = 'loopback-desktop', isLoopback = true) {
+  if (activeUploads.size > 0) {
     return false;
   }
-  cancelActiveTransfer('Restarting transfer');
+  if (activeTransferSession.timer && !isLoopback && activeTransferSession.ownerKey !== ownerKey) {
+    return false;
+  }
+  const safePath = sanitizeAndResolveUploadPath(filename);
+  const safeFilename = safePath ? safePath.cleanFilename : 'soko-v1.0.0-release.apk';
+  cancelSimulatedTransfer('Restarting transfer');
+  activeTransferSession.ownerKey = ownerKey;
+  filename = safeFilename;
 
   if (!fs.existsSync(TRANSFERS_DIR)) {
     try { fs.mkdirSync(TRANSFERS_DIR, { recursive: true }); } catch {}
@@ -5131,7 +5285,7 @@ function handleWsMessage(socket, messageStr) {
     }
 
     // Guard privileged packets against unauthorized sockets (CLI & file storage & notifications)
-    const PRIVILEGED_PACKETS = ['CLI_EXECUTE', 'FILE_OFFER', 'FILE_START', 'NOTIFICATION_POST', 'AGENT_SEND_PROMPT'];
+    const PRIVILEGED_PACKETS = ['CLI_EXECUTE', 'FILE_OFFER', 'FILE_START', 'FILE_CANCEL', 'FILE_RETRY', 'NOTIFICATION_POST', 'AGENT_SEND_PROMPT'];
     if (PRIVILEGED_PACKETS.includes(packet.packetType) && !socket.isAuthorized) {
       console.warn(`[Security Alert] Blocked privileged packet ${packet.packetType} from unauthorized socket.`);
       sendWsPacket(socket, {
@@ -5155,15 +5309,40 @@ function handleWsMessage(socket, messageStr) {
       return;
     }
 
-    // Cancel file transfer packet from phone or desktop
+    // Cancel file transfer packet from phone or desktop (Step 10: device-owned cancellation)
     if (packet.packetType === 'FILE_CANCEL') {
-      cancelActiveTransfer(packet.payload?.error || 'Cancelled by peer', true);
+      const wsOwner = resolveWsAuthorizedOwner(socket);
+      if (!wsOwner) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'unauthorized', action: 'FILE_CANCEL', error: 'Authorized device identity required.' },
+        });
+        return;
+      }
+      const reqId = packet.payload?.transferId || packet.payload?.id || null;
+      const result = cancelTransferForOwner(wsOwner, reqId, packet.payload?.error || 'Cancelled by peer', true);
+      if (!result.ok) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: result.status === 403 ? 'forbidden' : 'error', code: result.code, action: 'FILE_CANCEL', error: result.error },
+        });
+      }
       return;
     }
 
     // Retry file transfer packet from phone or desktop
     if (packet.packetType === 'FILE_RETRY') {
-      startSimulatedTransfer(packet.payload?.filename || 'soko-v1.0.0-release.apk');
+      const wsOwner = resolveWsAuthorizedOwner(socket);
+      if (!wsOwner) return;
+      startSimulatedTransfer(packet.payload?.filename || 'soko-v1.0.0-release.apk', wsOwner.deviceKey, wsOwner.isLoopback);
       return;
     }
 
@@ -5472,17 +5651,6 @@ function isRequestAuthorized(req) {
   } else {
     try {
       const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
-
-  // Restore automatic 100 Continue for non-upload routes; /api/upload gates it after auth/length/quota checks.
-  if (
-    options &&
-    options.isExpectContinue &&
-    !(url.pathname === '/api/upload' && (req.method === 'POST' || req.method === 'PUT')) &&
-    !res.headersSent &&
-    !res.destroyed
-  ) {
-    res.writeContinue();
-  }
       token = url.searchParams.get('token');
     } catch {}
   }
@@ -6598,8 +6766,13 @@ const serverHandler = (req, res, options = {}) => {
 
   // 5. Trigger high-speed file transfer (Protected)
   if (url.pathname === '/api/transfer' && req.method === 'POST') {
-    if (!isRequestAuthorized(req)) {
-      rejectUnauthorized(res);
+    if (!isAuthorized) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner) {
+      rejectUnauthorized(res, req);
       return;
     }
 
@@ -6609,9 +6782,9 @@ const serverHandler = (req, res, options = {}) => {
       try {
         const data = body ? JSON.parse(body) : {};
         const filename = data.filename || 'soko-v1.0.0-release.apk';
-        if (!startSimulatedTransfer(filename)) {
+        if (!startSimulatedTransfer(filename, owner.deviceKey, owner.isLoopback)) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'An active file upload is already in progress.', code: 'TRANSFER_BUSY' }));
+          res.end(JSON.stringify({ error: 'Another transfer is currently in progress.', code: 'TRANSFER_BUSY' }));
           return;
         }
 
@@ -6625,27 +6798,77 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 6. Cancel file transfer endpoint (Protected)
+  // 6. Cancel file transfer endpoint (Protected, Step 10: device-owned cancellation)
   if (url.pathname === '/api/transfer/cancel' && req.method === 'POST') {
-    if (!isRequestAuthorized(req)) {
-      rejectUnauthorized(res);
+    if (!isAuthorized) {
+      rejectUnauthorized(res, req);
       return;
     }
-    cancelActiveTransfer('Cancelled via REST API');
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ success: true, status: 'cancelled' }));
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    let body = '';
+    let bodyTooLarge = false;
+    req.on('data', (chunk) => {
+      if (body.length + chunk.length > 8192) {
+        bodyTooLarge = true;
+        return;
+      }
+      body += chunk.toString('utf8');
+    });
+    req.on('end', () => {
+      if (bodyTooLarge) {
+        res.writeHead(413, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Cancel request body too large.' }));
+        return;
+      }
+      let data = {};
+      if (body.trim()) {
+        try {
+          data = JSON.parse(body);
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid JSON body.' }));
+          return;
+        }
+      }
+      const reqId = (data && (data.transferId || data.id)) || url.searchParams.get('transferId') || url.searchParams.get('id') || null;
+      const reason = (data && typeof data.reason === 'string' && data.reason.trim())
+        ? data.reason.trim().slice(0, 200)
+        : 'Cancelled via REST API';
+      const result = cancelTransferForOwner(owner, reqId, reason, true);
+      if (!result.ok) {
+        res.writeHead(result.status || 400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: false,
+          error: result.error,
+          code: result.code,
+          ...(result.activeTransferIds ? { activeTransferIds: result.activeTransferIds } : {}),
+        }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, status: 'cancelled', id: result.id, cancelled: result.cancelled }));
+    });
     return;
   }
 
   // 7. Retry file transfer endpoint (Protected)
   if (url.pathname === '/api/transfer/retry' && req.method === 'POST') {
-    if (!isRequestAuthorized(req)) {
-      rejectUnauthorized(res);
+    if (!isAuthorized) {
+      rejectUnauthorized(res, req);
       return;
     }
-    if (!startSimulatedTransfer('soko-v1.0.0-release.apk')) {
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    if (!startSimulatedTransfer('soko-v1.0.0-release.apk', owner.deviceKey, owner.isLoopback)) {
       res.writeHead(409, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'An active file upload is already in progress.', code: 'TRANSFER_BUSY' }));
+      res.end(JSON.stringify({ error: 'Another transfer is currently in progress.', code: 'TRANSFER_BUSY' }));
       return;
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -6653,9 +6876,14 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 8. Real file binary upload (Step 09: bounded Content-Length, streaming ceiling, quota, backpressure, idle timeout)
+  // 8. Real file binary upload (Step 09/10: isolated per-transfer state, unique 0600 temp files, race-safe no-overwrite publish)
   if (url.pathname === '/api/upload' && (req.method === 'POST' || req.method === 'PUT')) {
     if (!isAuthorized) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner) {
       rejectUnauthorized(res, req);
       return;
     }
@@ -6684,9 +6912,9 @@ const serverHandler = (req, res, options = {}) => {
 
     const expectedLength = lengthCheck.length;
     const clientSha256 = shaCheck.sha256;
-    const deviceKey = req._authDeviceId ? `device:${req._authDeviceId}` : 'loopback-desktop';
+    const deviceKey = owner.deviceKey;
 
-    // Atomic synchronous admission check (concurrency + per-device daily UTC quota)
+    // Atomic synchronous admission check (concurrency 1/device, 4/global + daily UTC quota)
     const admission = uploadAdmission.tryReserve(deviceKey, expectedLength);
     if (!admission.ok) {
       sendUploadError(req, res, admission.status, admission.code, admission.error);
@@ -6694,41 +6922,33 @@ const serverHandler = (req, res, options = {}) => {
     }
     const reservation = admission.reservation;
 
-    // Protect existing shared activeTransferSession (Step 10 will isolate per-transfer state)
-    if (activeTransferSession.uploadActive || activeTransferSession.writeStream || activeTransferSession.timer) {
+    // Prevent colliding with an active simulated transfer (real uploads run concurrently across distinct devices)
+    if (activeTransferSession.timer) {
       uploadAdmission.release(reservation);
-      sendUploadError(req, res, 409, 'TRANSFER_BUSY', 'Another transfer is currently in progress. Please wait and retry.');
+      sendUploadError(req, res, 409, 'TRANSFER_BUSY', 'A simulated transfer is currently in progress. Please wait and retry.');
       return;
     }
 
-    const { cleanFilename, finalPath, partPath } = pathInfo;
-    const transferId = `upload-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    const { cleanFilename } = pathInfo;
+    const transferId = `upload-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
 
+    let tempInfo;
     try {
-      fs.mkdirSync(TRANSFERS_DIR, { recursive: true });
-    } catch (dirErr) {
-      uploadAdmission.release(reservation);
-      sendUploadError(req, res, 500, 'STORAGE_UNAVAILABLE', `Failed to prepare transfer directory: ${dirErr.message}`);
-      return;
-    }
-
-    let writeStream;
-    try {
-      writeStream = fs.createWriteStream(partPath, { flags: 'w', mode: 0o644 });
+      tempInfo = openUniqueTempFile(TRANSFERS_DIR, transferId);
     } catch (openErr) {
       uploadAdmission.release(reservation);
-      sendUploadError(req, res, 500, 'WRITE_OPEN_FAILED', `Failed to open transfer buffer: ${openErr.message}`);
+      const isDiskFull = openErr && openErr.code === 'ENOSPC';
+      sendUploadError(
+        req,
+        res,
+        isDiskFull ? 507 : 500,
+        isDiskFull ? 'DISK_FULL' : (openErr && openErr.code === 'UNSAFE_TRANSFERS_DIR' ? 'UNSAFE_TRANSFERS_DIR' : 'WRITE_OPEN_FAILED'),
+        isDiskFull ? 'Insufficient storage space for upload.' : `Failed to open transfer buffer: ${openErr.message}`
+      );
       return;
     }
 
-    activeTransferSession.id = transferId;
-    activeTransferSession.filename = cleanFilename;
-    activeTransferSession.partPath = partPath;
-    activeTransferSession.writeStream = writeStream;
-    activeTransferSession.totalBytes = expectedLength;
-    activeTransferSession.bytesTransferred = 0;
-    activeTransferSession.uploadActive = true;
-
+    const { partPath, writeStream } = tempInfo;
     const hash = crypto.createHash('sha256');
     const startedAtNs = process.hrtime.bigint();
     let receivedBytes = 0;
@@ -6736,6 +6956,27 @@ const serverHandler = (req, res, options = {}) => {
     let settled = false;
     let backpressured = false;
     let idleTimer = null;
+
+    const uploadEntry = {
+      id: transferId,
+      ownerKey: owner.deviceKey,
+      isLoopbackOwner: owner.isLoopback,
+      deviceId: owner.deviceId,
+      filename: cleanFilename,
+      partPath,
+      writeStream,
+      totalBytes: expectedLength,
+      bytesTransferred: 0,
+      cancel: (reason, broadcast) => {
+        settle('cancelled', {
+          status: 499,
+          code: 'UPLOAD_CANCELLED',
+          error: reason || 'Cancelled by user',
+          broadcast,
+        });
+      },
+    };
+    activeUploads.set(transferId, uploadEntry);
 
     const clearIdleTimer = () => {
       if (idleTimer) {
@@ -6771,21 +7012,7 @@ const serverHandler = (req, res, options = {}) => {
       res.removeListener('close', onResClose);
       writeStream.removeListener('drain', onDrain);
       writeStream.removeListener('error', onWriteError);
-      // Keep a silent sink so deferred stream open/destroy errors (e.g. EACCES next tick)
-      // can never crash the process after settle() detaches onWriteError.
       writeStream.on('error', () => {});
-    };
-
-    const resetOwnedSession = () => {
-      if (activeTransferSession.id === transferId) {
-        activeTransferSession.id = null;
-        activeTransferSession.filename = null;
-        activeTransferSession.partPath = null;
-        activeTransferSession.writeStream = null;
-        activeTransferSession.bytesTransferred = 0;
-        activeTransferSession.uploadActive = false;
-        activeTransferSession.onCancel = null;
-      }
     };
 
     const settle = (outcome, info = {}) => {
@@ -6793,10 +7020,11 @@ const serverHandler = (req, res, options = {}) => {
       settled = true;
       clearIdleTimer();
       detachListeners();
-      resetOwnedSession();
+      activeUploads.delete(transferId);
 
       if (outcome === 'success') {
         uploadAdmission.commit(reservation);
+        const savedFilename = info.finalFilename || cleanFilename;
         broadcastPacket({
           magic: 'SK',
           version: 1,
@@ -6805,7 +7033,9 @@ const serverHandler = (req, res, options = {}) => {
           packetType: 'FILE_COMPLETED',
           payload: {
             id: transferId,
-            filename: cleanFilename,
+            filename: savedFilename,
+            requestedFilename: cleanFilename,
+            collided: Boolean(info.collided),
             bytesDownloaded: receivedBytes,
             totalBytes: receivedBytes,
             speedBytesPerSec: 0,
@@ -6819,7 +7049,10 @@ const serverHandler = (req, res, options = {}) => {
           res.end(
             JSON.stringify({
               success: true,
-              filename: cleanFilename,
+              id: transferId,
+              filename: savedFilename,
+              requestedFilename: cleanFilename,
+              collided: Boolean(info.collided),
               bytes: receivedBytes,
               sha256: info.sha256,
             })
@@ -6862,15 +7095,6 @@ const serverHandler = (req, res, options = {}) => {
       } else {
         try { req.destroy(); } catch {}
       }
-    };
-
-    activeTransferSession.onCancel = (reason, broadcast) => {
-      settle('cancelled', {
-        status: 499,
-        code: 'UPLOAD_CANCELLED',
-        error: reason || 'Cancelled by user',
-        broadcast,
-      });
     };
 
     const onDrain = () => {
@@ -6921,7 +7145,7 @@ const serverHandler = (req, res, options = {}) => {
       }
 
       receivedBytes = nextBytes;
-      activeTransferSession.bytesTransferred = receivedBytes;
+      uploadEntry.bytesTransferred = receivedBytes;
       hash.update(chunk);
 
       const canContinue = writeStream.write(chunk);
@@ -6993,17 +7217,21 @@ const serverHandler = (req, res, options = {}) => {
           return;
         }
 
-        // Atomic rename: .part -> final filename
+        // Race-safe, no-overwrite, symlink-safe finalization (never auto-opens; mode 0o644)
         try {
-          fs.renameSync(partPath, finalPath);
-          try { fs.chmodSync(finalPath, 0o644); } catch {}
-          console.log(`[Bridge Upload] Successfully saved: ${finalPath} (${receivedBytes} bytes, SHA-256: ${computedSha256.slice(0, 12)}...)`);
-          settle('success', { sha256: computedSha256 });
+          const published = finalizeUploadedFileSafe(partPath, TRANSFERS_DIR, cleanFilename);
+          console.log(`[Bridge Upload] Successfully saved: ${published.finalPath} (${receivedBytes} bytes, SHA-256: ${computedSha256.slice(0, 12)}...)`);
+          settle('success', {
+            sha256: computedSha256,
+            finalFilename: published.finalFilename,
+            collided: published.collided,
+          });
         } catch (e) {
-          console.error('[Bridge Upload Rename Error]', e);
+          console.error('[Bridge Upload Finalize Error]', e);
+          const isDiskFull = e && e.code === 'ENOSPC';
           settle('error', {
-            status: 500,
-            code: 'FINALIZE_FAILED',
+            status: isDiskFull ? 507 : 500,
+            code: isDiskFull ? 'DISK_FULL' : 'FINALIZE_FAILED',
             error: e.message,
           });
         }
@@ -7016,7 +7244,7 @@ const serverHandler = (req, res, options = {}) => {
     req.on('close', onReqClose);
     res.on('close', onResClose);
 
-    console.log(`[Bridge Upload] Receiving file: ${cleanFilename} (${expectedLength} bytes, sandbox verified)`);
+    console.log(`[Bridge Upload] Receiving file: ${cleanFilename} (${expectedLength} bytes, id: ${transferId}, sandbox verified)`);
     broadcastPacket({
       magic: 'SK',
       version: 1,
@@ -7034,7 +7262,6 @@ const serverHandler = (req, res, options = {}) => {
       },
     });
 
-    // If client sent Expect: 100-continue, only allow body transmission now that all gates passed
     if (options && options.isExpectContinue && !res.headersSent && !res.destroyed) {
       res.writeContinue();
     }
@@ -7052,26 +7279,27 @@ const serverHandler = (req, res, options = {}) => {
       return;
     }
     try {
-      if (!fs.existsSync(TRANSFERS_DIR)) {
-        fs.mkdirSync(TRANSFERS_DIR, { recursive: true });
-      }
-      const files = fs.readdirSync(TRANSFERS_DIR)
-        .filter((f) => !f.endsWith('.part') && !f.startsWith('.'))
-        .map((f) => {
-          const stat = fs.statSync(path.join(TRANSFERS_DIR, f));
-          return {
+      const safeTransfersRoot = ensureSafeTransfersDir(TRANSFERS_DIR);
+      const files = [];
+      for (const f of fs.readdirSync(safeTransfersRoot)) {
+        if (f.endsWith('.part') || f.startsWith('.')) continue;
+        try {
+          const stat = fs.lstatSync(path.join(safeTransfersRoot, f));
+          if (stat.isSymbolicLink() || !stat.isFile()) continue;
+          files.push({
             filename: f,
             size: stat.size,
             mtime: stat.mtimeMs,
-          };
-        })
-        .sort((a, b) => b.mtime - a.mtime);
+          });
+        } catch {}
+      }
+      files.sort((a, b) => b.mtime - a.mtime);
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ files }));
     } catch (e) {
       res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: e.message }));
+      res.end(JSON.stringify({ error: e.message, ...(e.code === 'UNSAFE_TRANSFERS_DIR' ? { code: 'UNSAFE_TRANSFERS_DIR' } : {}) }));
     }
     return;
   }
@@ -7095,26 +7323,27 @@ const serverHandler = (req, res, options = {}) => {
         );
 
         if (data.action === 'folder' || !data.filename) {
+          const safeTransfersRoot = ensureSafeTransfersDir(TRANSFERS_DIR);
           if (!isDryRun) {
-            openFileOrFolder(TRANSFERS_DIR);
+            openFileOrFolder(safeTransfersRoot);
           }
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ success: true, opened: TRANSFERS_DIR, dryRun: isDryRun }));
+          res.end(JSON.stringify({ success: true, opened: safeTransfersRoot, dryRun: isDryRun }));
           return;
         }
 
-        const pathInfo = sanitizeAndResolveUploadPath(data.filename);
-        if (!pathInfo || !fs.existsSync(pathInfo.finalPath)) {
+        const safeTarget = resolveSafeExistingTransferPath(data.filename);
+        if (!safeTarget) {
           res.writeHead(404, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'File not found on disk' }));
           return;
         }
 
         if (!isDryRun) {
-          openFileOrFolder(pathInfo.finalPath);
+          openFileOrFolder(safeTarget.finalPath);
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: true, opened: pathInfo.finalPath, dryRun: isDryRun }));
+        res.end(JSON.stringify({ success: true, opened: safeTarget.finalPath, dryRun: isDryRun }));
       } catch (err) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: err.message }));
@@ -7131,17 +7360,31 @@ const serverHandler = (req, res, options = {}) => {
       return;
     }
     let rawFilename = '';
-    if (url.pathname === '/api/transfers/download') {
-      rawFilename = url.searchParams.get('filename') || '';
-    } else {
-      rawFilename = decodeURIComponent(url.pathname.replace(/^\/transfers\//, ''));
+    try {
+      if (url.pathname === '/api/transfers/download') {
+        rawFilename = url.searchParams.get('filename') || '';
+      } else {
+        rawFilename = decodeURIComponent(url.pathname.replace(/^\/transfers\//, ''));
+      }
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'text/plain' });
+      res.end('Malformed filename encoding');
+      return;
     }
 
     let finalPath = '';
     let cleanFilename = '';
 
     if (isMusicCache) {
-      const musicFilename = path.basename(decodeURIComponent(url.pathname.replace(/^\/transfers\/music\//, '')));
+      let decodedMusic = '';
+      try {
+        decodedMusic = decodeURIComponent(url.pathname.replace(/^\/transfers\/music\//, ''));
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'text/plain' });
+        res.end('Malformed music filename encoding');
+        return;
+      }
+      const musicFilename = path.basename(decodedMusic);
       finalPath = resolveMusicFilePath(musicFilename);
       cleanFilename = musicFilename;
       if (!finalPath) {
@@ -7156,17 +7399,38 @@ const serverHandler = (req, res, options = {}) => {
         broadcastAudioStatus();
       });
     } else {
-      const pathInfo = sanitizeAndResolveUploadPath(rawFilename);
-      if (!pathInfo || !fs.existsSync(pathInfo.finalPath)) {
+      const safeTarget = resolveSafeExistingTransferPath(rawFilename);
+      if (!safeTarget) {
         res.writeHead(404, { 'Content-Type': 'text/plain' });
         res.end('File not found in storage');
         return;
       }
-      finalPath = pathInfo.finalPath;
-      cleanFilename = pathInfo.cleanFilename;
+      finalPath = safeTarget.finalPath;
+      cleanFilename = safeTarget.cleanFilename;
     }
 
-    const stat = fs.statSync(finalPath);
+    // Open once with O_RDONLY | O_NOFOLLOW to close the TOCTOU symlink/delete race
+    let downloadFd;
+    let stat;
+    try {
+      const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+      downloadFd = fs.openSync(finalPath, openFlags);
+      stat = fs.fstatSync(downloadFd);
+      if (!stat.isFile()) {
+        fs.closeSync(downloadFd);
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        res.end('File not found in storage');
+        return;
+      }
+    } catch {
+      if (downloadFd !== undefined) {
+        try { fs.closeSync(downloadFd); } catch {}
+      }
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      res.end('File not found in storage');
+      return;
+    }
+
     const mime = getMimeType(cleanFilename);
     const disposition = url.searchParams.get('download') === '1' ? 'attachment' : 'inline';
     const range = req.headers.range;
@@ -7177,6 +7441,7 @@ const serverHandler = (req, res, options = {}) => {
       const end = parts[1] ? parseInt(parts[1], 10) : stat.size - 1;
 
       if (isNaN(start) || start >= stat.size || end >= stat.size) {
+        try { fs.closeSync(downloadFd); } catch {}
         res.writeHead(416, {
           'Content-Range': `bytes */${stat.size}`,
           'Access-Control-Allow-Origin': '*',
@@ -7194,7 +7459,7 @@ const serverHandler = (req, res, options = {}) => {
         'Access-Control-Allow-Origin': '*',
         'Cache-Control': 'no-cache',
       });
-      fs.createReadStream(finalPath, { start, end }).pipe(res);
+      fs.createReadStream('', { fd: downloadFd, start, end, autoClose: true }).pipe(res);
       return;
     }
 
@@ -7207,7 +7472,7 @@ const serverHandler = (req, res, options = {}) => {
       'Cache-Control': 'no-cache',
     });
 
-    fs.createReadStream(finalPath).pipe(res);
+    fs.createReadStream('', { fd: downloadFd, autoClose: true }).pipe(res);
     return;
   }
 
@@ -7439,6 +7704,12 @@ const masterServer = net.createServer((socket) => {
 });
 
 function startServer(portToTry) {
+  // Step 10: remove orphaned .soko-tmp-*.part regular files from prior crashes
+  const cleanedTemps = cleanupOrphanedUploadTemps(TRANSFERS_DIR);
+  if (cleanedTemps > 0) {
+    console.log(`[Bridge Transfer Cleanup] Removed ${cleanedTemps} orphaned upload temp file(s) on startup.`);
+  }
+
   corsHardener.setPort(portToTry);
   masterServer.once('error', (err) => {
     console.error('[Bridge] Server error:', err);
@@ -7476,6 +7747,20 @@ function startServer(portToTry) {
 }
 
 if (require.main === module) {
+  const handleShutdownSignal = () => {
+    shutdownActiveTransfers('Bridge shutting down');
+    try { masterServer.close(); } catch {}
+    process.exit(0);
+  };
+  process.once('SIGTERM', handleShutdownSignal);
+  process.once('SIGINT', handleShutdownSignal);
+  process.on('exit', () => {
+    for (const upload of activeUploads.values()) {
+      try {
+        if (upload.partPath && fs.existsSync(upload.partPath)) fs.unlinkSync(upload.partPath);
+      } catch {}
+    }
+  });
   startServer(PORT);
 }
 

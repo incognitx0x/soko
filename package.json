@@ -23,7 +23,7 @@
     "test:crypto": "node packages/security/tests/crypto_unit.test.js && node tests/test_crypto_e2ee.js",
     "test:agent": "node packages/agent-remote/tests/agent_remote.test.js && node tests/test_agent_activity.js && node tests/test_mobile_terminal.js && node tests/test_agent_remote_integration.js",
     "test:characters": "node tests/test_character_system.js",
-    "test:security": "node tests/test_security.js && node tests/test_bridge_health.js && node tests/test_ws_security.js && node tests/test_replay_isolation.js && node tests/test_upload_limits.js",
+    "test:security": "node tests/test_security.js && node tests/test_bridge_health.js && node tests/test_ws_security.js && node tests/test_replay_isolation.js && node tests/test_upload_limits.js && node tests/test_transfer_isolation.js",
     "test:discovery": "node tests/test_discovery.js",
     "test:qr": "node tests/test_universal_qr.js",
     "test:scanning": "node tests/test_device_scanning_edge_cases.js && node tests/test_device_scanning_live.js",

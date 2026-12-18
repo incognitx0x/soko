@@ -2904,6 +2904,7 @@
         document.getElementById('btnRetryTransfer').style.display = 'none';
         blinkBot();
       } else if (packet.packetType === 'FILE_PROGRESS' || packet.packetType === 'FILE_COMPLETED') {
+        if (packet.payload?.id) activeTransferId = packet.payload.id;
         const pct = packet.payload?.percentage || 0;
         const fname = packet.payload?.filename ? `${packet.payload.filename}: ` : '';
         const fill = document.getElementById('transferFill');
@@ -2913,7 +2914,8 @@
         document.getElementById('transferSpeed').innerText = pct === 100 ? 'Complete' : 'Receiving';
         document.getElementById('btnCancelTransfer').style.display = pct === 100 ? 'none' : 'flex';
         document.getElementById('btnRetryTransfer').style.display = 'none';
-        if (pct === 100) {
+        if (packet.packetType === 'FILE_COMPLETED' || pct === 100) {
+          activeTransferId = null;
           blinkBot();
           const completedFilename = packet.payload?.filename || 'soko-v1.0.0-release.apk';
           lastTransferredFilename = completedFilename;
@@ -2926,7 +2928,7 @@
           addMobileTransferHistory({
             id: packet.payload?.id,
             filename: completedFilename,
-            totalBytes: packet.payload?.totalBytes || packet.payload?.bytesDownloaded || 52000000,
+            totalBytes: typeof packet.payload?.totalBytes === 'number' ? packet.payload.totalBytes : (typeof packet.payload?.bytesDownloaded === 'number' ? packet.payload.bytesDownloaded : 0),
             direction: 'received',
             status: 'completed',
             completedAt: Date.now()
@@ -2937,6 +2939,7 @@
           }, 2000);
         }
       } else if (packet.packetType === 'FILE_CANCEL' || packet.packetType === 'FILE_FAILED') {
+        activeTransferId = null;
         const isCancel = packet.packetType === 'FILE_CANCEL';
         const fill = document.getElementById('transferFill');
         fill.style.background = isCancel ? 'var(--color-amber)' : 'var(--color-red)';
@@ -3448,10 +3451,15 @@
       }
 
       const payload = { status: 'cancelled', error: 'Cancelled by user' };
+      if (typeof activeTransferId === 'string' && activeTransferId) {
+        payload.transferId = activeTransferId;
+        payload.id = activeTransferId;
+      }
       const sentWs = sendPacket('FILE_CANCEL', payload);
       if (!sentWs) {
         postHttp('/api/transfer/cancel', payload);
       }
+      activeTransferId = null;
 
       const fill = document.getElementById('transferFill');
       fill.style.background = 'var(--color-amber)';
@@ -3522,20 +3530,29 @@
         activeUploadXhr = null;
         syncWakeLockState();
         if (xhr.status >= 200 && xhr.status < 300) {
+          let savedFilename = file.name;
+          let savedId = null;
+          try {
+            const parsed = JSON.parse(xhr.responseText || '{}');
+            if (typeof parsed.filename === 'string' && parsed.filename) savedFilename = parsed.filename;
+            if (typeof parsed.id === 'string' && parsed.id) savedId = parsed.id;
+          } catch (e) {}
+          activeTransferId = null;
           fill.style.width = '100%';
-          document.getElementById('transferStatus').innerText = `Saved to Desktop: ${file.name}`;
+          document.getElementById('transferStatus').innerText = `Saved to Desktop: ${savedFilename}`;
           document.getElementById('transferSpeed').innerText = 'Complete';
           document.getElementById('btnCancelTransfer').style.display = 'none';
-          showToast(`File transferred to Desktop: ${file.name}`, 'success');
-          lastTransferredFilename = file.name;
+          showToast(`File transferred to Desktop: ${savedFilename}`, 'success');
+          lastTransferredFilename = savedFilename;
           const actionWrap = document.getElementById('transferActionWrap');
           const actionText = document.getElementById('btnDownloadFinishedText');
           if (actionWrap && actionText) {
-            actionText.innerText = `Open "${file.name}"`;
+            actionText.innerText = `Open "${savedFilename}"`;
             actionWrap.style.display = 'block';
           }
           addMobileTransferHistory({
-            filename: file.name,
+            id: savedId || undefined,
+            filename: savedFilename,
             totalBytes: file.size,
             direction: 'sent',
             status: 'completed',
@@ -3749,6 +3766,7 @@
     }
 
     let lastTransferredFilename = null;
+    let activeTransferId = null;
 
     function openOrDownloadLastFile() {
       if (lastTransferredFilename) {

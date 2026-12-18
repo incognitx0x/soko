@@ -316,7 +316,7 @@ async function run() {
 
       const over = await uploadRequest(port, { filename: 'over-1k.bin', body: crypto.randomBytes(1025) });
       assert.strictEqual(over.status, 413);
-      assert.strictEqual(fs.existsSync(path.join(TEMP_TRANSFERS, 'over-1k.bin.part')), false);
+      assert.strictEqual(fs.readdirSync(TEMP_TRANSFERS).some((f) => f.endsWith('.part') || f.startsWith('.soko-tmp-')), false);
 
       // Verify no hardcoded 1000000/42000000 telemetry values
       for (const ev of wsEvents) {
@@ -349,7 +349,7 @@ async function run() {
         query: `sha256=${'0'.repeat(64)}`,
       });
       assert.strictEqual(mismatch.status, 400);
-      assert.strictEqual(fs.existsSync(path.join(TEMP_TRANSFERS, 'mismatch.bin.part')), false);
+      assert.strictEqual(fs.readdirSync(TEMP_TRANSFERS).some((f) => f.endsWith('.part') || f.startsWith('.soko-tmp-')), false);
       await new Promise((r) => setTimeout(r, 50));
       assert.ok(wsEvents.some((e) => e.packetType === 'FILE_FAILED'), 'Expected FILE_FAILED on checksum mismatch');
       assert.strictEqual(wsEvents.some((e) => e.packetType === 'FILE_CANCEL'), false, 'FILE_CANCEL must not clobber FILE_FAILED');
@@ -401,7 +401,7 @@ async function run() {
       assert.ok(under === 400 || under === 499 || under === 0, `Unexpected under-run status: ${under}`);
       await new Promise((r) => setTimeout(r, 100));
       assert.strictEqual(fs.existsSync(path.join(TEMP_TRANSFERS, 'underrun.bin')), false);
-      assert.strictEqual(fs.existsSync(path.join(TEMP_TRANSFERS, 'underrun.bin.part')), false);
+      assert.strictEqual(fs.readdirSync(TEMP_TRANSFERS).some((f) => f.endsWith('.part') || f.startsWith('.soko-tmp-')), false);
 
       // Slow/stalled upload hits 350ms idle timeout -> 408 and cleans .part
       const stalled = await new Promise((resolve) => {
@@ -416,7 +416,7 @@ async function run() {
         });
       });
       assert.strictEqual(stalled, 408);
-      assert.strictEqual(fs.existsSync(path.join(TEMP_TRANSFERS, 'stalled.bin.part')), false);
+      assert.strictEqual(fs.readdirSync(TEMP_TRANSFERS).some((f) => f.endsWith('.part') || f.startsWith('.soko-tmp-')), false);
 
       // External /api/transfer/cancel during active upload cleans .part and frees slot/quota
       const cancelPromise = new Promise((resolve) => {
@@ -434,7 +434,7 @@ async function run() {
       const cancelRes = await httpJson(port, 'POST', '/api/transfer/cancel');
       assert.strictEqual(cancelRes.status, 200);
       assert.strictEqual(await cancelPromise, 499);
-      assert.strictEqual(fs.existsSync(path.join(TEMP_TRANSFERS, 'ext-cancel.bin.part')), false);
+      assert.strictEqual(fs.readdirSync(TEMP_TRANSFERS).some((f) => f.endsWith('.part') || f.startsWith('.soko-tmp-')), false);
     });
 
     await itAsync('Rejects overlapping upload and /api/transfer with 409 without cancelling active upload; enforces daily quota', async () => {

@@ -287,7 +287,7 @@ async function runTests() {
     );
     assert(resMismatch.status === 400, 'Mismatched checksum rejected with HTTP 400');
     assert(!fs.existsSync(path.join(TRANSFERS_DIR, 'checksum-fail.bin')), 'Target file was NOT created');
-    assert(!fs.existsSync(path.join(TRANSFERS_DIR, 'checksum-fail.bin.part')), 'Partial buffer (.part) cleaned up with zero leaks');
+    assert(!fs.readdirSync(TRANSFERS_DIR).some((f) => f.endsWith('.part') || f.startsWith('.soko-tmp-')), 'Partial buffer (.part / .soko-tmp-*) cleaned up with zero leaks');
 
     // Test GET /api/transfers storage history list
     const resList = await request('GET', '/api/transfers');
