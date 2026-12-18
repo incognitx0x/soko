@@ -404,24 +404,39 @@ async function run() {
       repairedAlice.client.send(repairedAlice.cipher.encrypt({ type: 'HEARTBEAT_PING' }, { packetId: 1 }));
       assert.strictEqual((await repairedAlice.client.waitFor('HEARTBEAT_PONG')).packetType, 'HEARTBEAT_PONG');
 
-      // Unpair Alice via HTTP -> Alice de-authorized, Bob stays working
+      // Unpair Alice via HTTP -> Alice receives DEVICE_UNPAIRED and socket closes with 4001; Bob stays working
+      const aliceClosePromise = new Promise((resolve) => repairedAlice.client.ws.once('close', (code) => resolve(code)));
       const unpairRes = await httpJson(port, 'POST', '/api/unpair', { deviceId: alice.deviceId });
       assert.strictEqual(unpairRes.status, 200);
       await repairedAlice.client.waitFor('DEVICE_UNPAIRED');
+      assert.strictEqual(await aliceClosePromise, 4001, 'Unpaired device socket must close immediately with 4001');
 
-      repairedAlice.client.send(repairedAlice.cipher.encrypt({ type: 'HEARTBEAT_PING' }, { packetId: 2 }));
-      assert.strictEqual((await repairedAlice.client.waitFor('SECURITY_ALERT')).payload.error, 'DECRYPTION_FAILED');
+      // Reconnecting with the unpaired token must NOT authorize
+      const aliceRe = await connectClient(port, '192.168.50.10');
+      aliceRe.send({
+        magic: 'SK',
+        version: 1,
+        packetId: 1,
+        timestamp: Date.now(),
+        packetType: 'COMPANION_ANNOUNCE',
+        payload: { deviceId: alice.deviceId, token: repairedAlice.token },
+      });
+      await aliceRe.waitFor('BRIDGE_STATUS');
+      aliceRe.send(repairedAlice.cipher.encrypt({ type: 'HEARTBEAT_PING' }, { packetId: 2 }));
+      assert.strictEqual((await aliceRe.waitFor('SECURITY_ALERT')).payload.error, 'DECRYPTION_FAILED');
+      await aliceRe.close();
 
       bob.client.send(bob.cipher.encrypt({ type: 'HEARTBEAT_PING' }, { packetId: 4 }));
       assert.strictEqual((await bob.client.waitFor('HEARTBEAT_PONG')).packetType, 'HEARTBEAT_PONG');
 
-      // Revoke all clears Bob too
-      const revokeRes = await httpJson(port, 'POST', '/api/auth/revoke-all');
+      // Revoke all requires owner confirmation and closes Bob's socket immediately with 4001
+      const bobClosePromise = new Promise((resolve) => bob.client.ws.once('close', (code) => resolve(code)));
+      const confRes = await httpJson(port, 'POST', '/api/security/confirmations', { action: 'auth.revoke_all' });
+      assert.strictEqual(confRes.status, 201);
+      const revokeRes = await httpJson(port, 'POST', '/api/auth/revoke-all', { confirmationId: confRes.body.confirmationId });
       assert.strictEqual(revokeRes.status, 200);
       await bob.client.waitFor('DEVICE_UNPAIRED');
-
-      bob.client.send(bob.cipher.encrypt({ type: 'HEARTBEAT_PING' }, { packetId: 5 }));
-      assert.strictEqual((await bob.client.waitFor('SECURITY_ALERT')).payload.error, 'DECRYPTION_FAILED');
+      assert.strictEqual(await bobClosePromise, 4001, 'Revoked device socket must close immediately with 4001');
 
       await repairedAlice.client.close();
       await bob.client.close();

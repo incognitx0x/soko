@@ -261,6 +261,24 @@ class AgentSessionManager {
 
     const discovered = this.discoveredFiles.get(sessionId);
     if (discovered && discovered.provider !== 'antigravity' && fs.existsSync(discovered.transcriptPath)) {
+      try {
+        const stat = fs.lstatSync(discovered.transcriptPath);
+        if (stat.isSymbolicLink() || !stat.isFile()) return null;
+        const allowedRoots = discovered.provider === 'codex' ? this.codexSessionDirs : this.claudeProjectDirs;
+        const realTranscript = fs.realpathSync(discovered.transcriptPath);
+        const insideRoot = (allowedRoots || []).some((root) => {
+          try {
+            const realRoot = fs.realpathSync(root);
+            const rel = path.relative(realRoot, realTranscript);
+            return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+          } catch {
+            return false;
+          }
+        });
+        if (!insideRoot) return null;
+      } catch {
+        return null;
+      }
       return {
         sessionId,
         provider: discovered.provider,
@@ -272,6 +290,27 @@ class AgentSessionManager {
     for (const bDir of this.brainDirs) {
       const candidateTranscript = path.join(bDir, sessionId, '.system_generated/logs/transcript.jsonl');
       if (fs.existsSync(candidateTranscript)) {
+        // Symlink containment check: reject symlinks at any segment & escapes outside brainDir
+        let realTranscript;
+        try {
+          const segments = [
+            path.join(bDir, sessionId),
+            path.join(bDir, sessionId, '.system_generated'),
+            path.join(bDir, sessionId, '.system_generated', 'logs'),
+            candidateTranscript,
+          ];
+          for (const seg of segments) {
+            if (fs.lstatSync(seg).isSymbolicLink()) return null;
+          }
+          const stat = fs.lstatSync(candidateTranscript);
+          if (!stat.isFile()) return null;
+          const realBrain = fs.realpathSync(bDir);
+          realTranscript = fs.realpathSync(candidateTranscript);
+          const rel = path.relative(realBrain, realTranscript);
+          if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
+        } catch {
+          return null;
+        }
         let lockPath = null;
         for (const pDir of this.presenceDirs) {
           const cLock = path.join(pDir, `${sessionId}.lock`);
@@ -283,7 +322,7 @@ class AgentSessionManager {
         return {
           sessionId,
           brainDir: path.join(bDir, sessionId),
-          transcriptPath: candidateTranscript,
+          transcriptPath: realTranscript,
           lockPath,
         };
       }
@@ -345,7 +384,11 @@ class AgentSessionManager {
 
           seen.add(sessionId);
           const meta = this._peekSessionMetadata(tPath, stat, sessionId);
-          this.discoveredFiles.set(sessionId, { provider: 'antigravity', transcriptPath: tPath });
+          this.discoveredFiles.set(sessionId, {
+            provider: 'antigravity',
+            transcriptPath: tPath,
+            workspace: meta.workspace || '',
+          });
 
           let status = 'idle';
           if (ageMs >= STALE_LOCK_TIMEOUT_MS || (hasLockFile && !isLocked)) {
@@ -840,11 +883,6 @@ class AgentSessionManager {
         fs.readSync(fd, buffer, 0, readSize, 0);
 
         const text = buffer.toString('utf8');
-        const wsMatch = text.match(/Active Workspaces:\s*\n\s*-\s*([^\n\r]+)/i) ||
-                        text.match(/Command Working Directory:\s*([^\n\r]+)/i);
-        if (wsMatch && wsMatch[1]) {
-          workspace = wsMatch[1].trim();
-        }
 
         // Subagent detection:
         // Main agent starts with source: 'USER_EXPLICIT' or a user prompt <USER_REQUEST>.
@@ -856,6 +894,15 @@ class AgentSessionManager {
             const item = JSON.parse(headLines[i]);
             const src = item.source ? String(item.source) : '';
             const content = item.content ? String(item.content) : '';
+            // Only trust workspace metadata from the initial header/system entry (never tool output or later user text)
+            const isTrustedHeaderLine = i === 0 && (src === '' || src.startsWith('SYSTEM') || item.type === 'SYSTEM' || item.type === 'SYSTEM_MESSAGE' || item.type === 'USER_INPUT');
+            if (!workspace && isTrustedHeaderLine && content) {
+              const cWsMatch = content.match(/Active Workspaces:\s*\n\s*-\s*([^\n\r]+)/i) ||
+                               content.match(/Command Working Directory:\s*([^\n\r]+)/i);
+              if (cWsMatch && cWsMatch[1]) {
+                workspace = cWsMatch[1].trim();
+              }
+            }
 
             if (i === 0 || !isSubagent) {
               if (
@@ -1360,12 +1407,12 @@ class AgentSessionManager {
     if (!this.isValidSessionId(sessionId)) {
       throw new Error(`Invalid session ID '${sessionId}'.`);
     }
-    const cleanPrompt = String(prompt || '').trim();
+    if (typeof prompt !== 'string' || prompt.includes('\0') || prompt.length > 16000) {
+      throw new Error('Invalid prompt: must be a non-empty string without null bytes (max 16000 chars).');
+    }
+    const cleanPrompt = prompt.trim();
     if (!cleanPrompt) {
       throw new Error('Prompt cannot be empty.');
-    }
-    if (cleanPrompt.length > 16000) {
-      throw new Error('Prompt is too long (maximum 16,000 characters).');
     }
 
     const paths = this.resolveSessionPaths(sessionId);
@@ -1375,6 +1422,49 @@ class AgentSessionManager {
 
     if (paths.provider === 'codex' || paths.provider === 'claude') {
       throw new Error(`${paths.provider} sessions are observation-only. Continue in the original terminal.`);
+    }
+
+    // Fail-closed workspace allowlist enforcement when approvedWorkspaces is supplied (remote callers)
+    let validatedCwd = null;
+    if (Array.isArray(options.approvedWorkspaces)) {
+      let workspacePath = null;
+      try {
+        if (paths.transcriptPath && typeof this._peekSessionMetadata === 'function') {
+          const tStat = fs.statSync(paths.transcriptPath);
+          const meta = this._peekSessionMetadata(paths.transcriptPath, tStat, sessionId);
+          if (meta && typeof meta.workspace === 'string' && meta.workspace.trim()) {
+            workspacePath = meta.workspace.trim();
+          }
+        }
+      } catch {}
+      const foldCase = os.platform() === 'win32' || os.platform() === 'darwin';
+      let approved = false;
+      if (workspacePath && options.approvedWorkspaces.length > 0) {
+        try {
+          const realWs = fs.realpathSync(workspacePath);
+          if (fs.statSync(realWs).isDirectory()) {
+            const normWs = foldCase ? realWs.toLowerCase() : realWs;
+            for (const allowed of options.approvedWorkspaces) {
+              if (typeof allowed !== 'string' || !allowed.trim()) continue;
+              try {
+                const realAllowed = fs.realpathSync(allowed.trim());
+                const normAllowed = foldCase ? realAllowed.toLowerCase() : realAllowed;
+                const rel = path.relative(normAllowed, normWs);
+                if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+                  approved = true;
+                  validatedCwd = realWs;
+                  break;
+                }
+              } catch {}
+            }
+          }
+        } catch {}
+      }
+      if (!approved) {
+        const err = new Error('Session workspace is not in the approved remote dispatch allowlist.');
+        err.code = 'WORKSPACE_NOT_APPROVED';
+        throw err;
+      }
     }
 
     // Edge Case: If another command execution for this session is active, queue it
@@ -1396,6 +1486,7 @@ class AgentSessionManager {
       const mode = ALLOWED_MODES.has(options.mode) ? options.mode : 'auto';
       const effort = ALLOWED_EFFORTS.has(options.effort) ? options.effort : 'medium';
 
+      // Never pass --dangerously-skip-permissions for dispatched prompts (Step 11 / S-04)
       const child = spawn(
         'agy',
         [
@@ -1405,12 +1496,12 @@ class AgentSessionManager {
           mode,
           '--effort',
           effort,
-          '--dangerously-skip-permissions',
           '-p',
           cleanPrompt,
         ],
         {
           env: { ...process.env, TERM: 'dumb', CI: 'true' },
+          ...(validatedCwd ? { cwd: validatedCwd } : {}),
         }
       );
 

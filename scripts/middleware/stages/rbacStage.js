@@ -19,8 +19,6 @@ const DEFAULT_CLI_WHITELIST = new Set([
   'git-status',
   'status',
   'agy-status',
-  'test',
-  'agy-test',
 ]);
 
 /**

@@ -43,6 +43,14 @@ const {
   finalizeUploadedFileSafe,
   cleanupOrphanedUploadTemps,
 } = require('./upload_policy');
+const {
+  validateRequestedScopes,
+  loadRemoteFeatures,
+  saveRemoteFeatures,
+  isDestructivePrompt,
+  sha256Hex,
+  createConfirmationManager,
+} = require('./capability_policy');
 const { WebSocketServer } = require('ws');
 
 const WebSocketState = {
@@ -947,6 +955,9 @@ function clearAllReplayState() {
 
 function deauthorizeSocket(client) {
   if (!client || client.isLocalDesktop) return;
+  try {
+    if (typeof removeStreamSubscriber === 'function') removeStreamSubscriber(null, client);
+  } catch {}
   client.isAuthorized = false;
   client.deviceId = null;
   client.token = null;
@@ -1017,6 +1028,130 @@ const trustedDevices = trustStore;
 
 function saveTrustStore(store) {
   trustStore.save();
+}
+
+// Step 11 (S-04): Remote feature toggles (default OFF, fail-closed 0600 JSON) & one-use confirmations
+let remoteFeatures = loadRemoteFeatures(SOKO_CONFIG_DIR);
+const confirmationManager = createConfirmationManager({ ttlMs: 60_000, maxPending: 64 });
+
+function getPublicRemoteFeaturesSummary() {
+  return {
+    remoteCliEnabled: remoteFeatures.remoteCliEnabled === true,
+    remoteAgentDispatchEnabled: remoteFeatures.remoteAgentDispatchEnabled === true,
+    approvedWorkspaceCount: Array.isArray(remoteFeatures.approvedWorkspaces) ? remoteFeatures.approvedWorkspaces.length : 0,
+  };
+}
+
+function isRemoteScopeAllowed(owner, scope) {
+  if (!owner) return false;
+  if (owner.isLoopback) return true;
+  if (!owner.deviceId) return false;
+  return trustStore.hasScope(owner.deviceId, scope);
+}
+
+function getDeviceAliasIds(deviceId) {
+  const ids = new Set();
+  if (!deviceId) return ids;
+  ids.add(deviceId);
+  const rec = trustedDevices.get(deviceId);
+  if (rec && rec.sessionKey) {
+    for (const [id, entry] of trustedDevices.entries()) {
+      if (entry && entry.sessionKey === rec.sessionKey) {
+        ids.add(id);
+      }
+    }
+  }
+  return ids;
+}
+
+function closeRevokedSocket(client, code = 4001, reason = 'SESSION_REVOKED') {
+  if (!client || client.isLocalDesktop) return;
+  deauthorizeSocket(client);
+  try {
+    if (typeof client.close === 'function' && (client.readyState === WebSocket.OPEN || client.readyState === WebSocket.CONNECTING)) {
+      client.close(code, reason);
+    }
+  } catch {}
+}
+
+function readJsonBody(req, res, maxBytes, onOk) {
+  const chunks = [];
+  let totalBytes = 0;
+  let aborted = false;
+  req.on('data', (chunk) => {
+    if (aborted) return;
+    totalBytes += chunk.length;
+    if (totalBytes > maxBytes) {
+      aborted = true;
+      res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' });
+      res.end(JSON.stringify({ success: false, code: 'PAYLOAD_TOO_LARGE', error: `Request body exceeds ${maxBytes} bytes.` }), () => {
+        try { req.destroy(); } catch {}
+      });
+      return;
+    }
+    chunks.push(chunk);
+  });
+  req.on('end', () => {
+    if (aborted) return;
+    const raw = Buffer.concat(chunks).toString('utf8');
+    let parsed = {};
+    if (raw.trim().length > 0) {
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, code: 'INVALID_JSON', error: 'Invalid JSON request body.' }));
+        return;
+      }
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'INVALID_JSON', error: 'JSON body must be an object.' }));
+      return;
+    }
+    onOk(parsed);
+  });
+}
+
+function revokeDeviceSockets(deviceIds, payload = {}, closeCode = 4001, closeReason = 'DEVICE_UNPAIRED') {
+  const idSet = deviceIds instanceof Set ? deviceIds : new Set(Array.isArray(deviceIds) ? deviceIds : [deviceIds].filter(Boolean));
+  for (const client of Array.from(activeClients)) {
+    if (!client.isLocalDesktop && client.deviceId && idSet.has(client.deviceId)) {
+      const targetId = client.deviceId;
+      sendWsPacket(client, {
+        magic: 'SK',
+        version: 1,
+        packetId: Date.now(),
+        timestamp: Date.now(),
+        packetType: 'DEVICE_UNPAIRED',
+        payload: {
+          success: true,
+          deviceId: targetId,
+          ...payload,
+        },
+      });
+      closeRevokedSocket(client, closeCode, closeReason);
+    }
+  }
+}
+
+function revokeAllDeviceSockets(payload = {}, closeCode = 4001, closeReason = 'ALL_SESSIONS_REVOKED') {
+  for (const client of Array.from(activeClients)) {
+    if (!client.isLocalDesktop) {
+      sendWsPacket(client, {
+        magic: 'SK',
+        version: 1,
+        packetId: Date.now(),
+        timestamp: Date.now(),
+        packetType: 'DEVICE_UNPAIRED',
+        payload: {
+          success: true,
+          ...payload,
+        },
+      });
+      closeRevokedSocket(client, closeCode, closeReason);
+    }
+  }
 }
 
 const tokenManager = new TokenManager(trustStore, { tokenTtlMs: DEFAULT_TOKEN_TTL_MS });
@@ -3005,83 +3140,139 @@ setInterval(() => {
 }, 400);
 
 
-// Strict CLI execution whitelist to prevent Remote Code Execution (RCE)
-const CLI_WHITELIST = {
-  'sysinfo': {
+// Step 11 (S-04): Strict shell-free CLI execution whitelist (pure JS handlers + execFile tuples)
+function runExecFileText(file, args, opts) {
+  return new Promise((resolve) => {
+    execFile(file, args, { ...opts, shell: false }, (error, stdout, stderr) => {
+      resolve({ error, stdout: stdout || '', stderr: stderr || '' });
+    });
+  });
+}
+
+function formatSysinfoOutput() {
+  const isWin = os.platform() === 'win32';
+  const totalMemGb = (os.totalmem() / (1024 ** 3)).toFixed(1);
+  const freeMemGb = (os.freemem() / (1024 ** 3)).toFixed(1);
+  const usedMemGb = (Number(totalMemGb) - Number(freeMemGb)).toFixed(1);
+  const uptimeHrs = Math.floor(os.uptime() / 3600);
+  const uptimeMins = Math.floor((os.uptime() % 3600) / 60);
+  const osDesc = isWin
+    ? `Windows ${os.release()} (${os.arch()})`
+    : `${os.type()} ${os.release()} (${os.arch()})`;
+  const uptimeDesc = `up ${uptimeHrs} hour${uptimeHrs === 1 ? '' : 's'}, ${uptimeMins} minute${uptimeMins === 1 ? '' : 's'}`;
+  const memDesc = `RAM: ${usedMemGb}GB / ${totalMemGb}GB (free: ${freeMemGb}GB)`;
+  return `OS: ${osDesc}\nUptime: ${uptimeDesc}\n${memDesc}`;
+}
+
+function formatMemOutput() {
+  const totalMb = os.totalmem() / (1024 * 1024);
+  const freeMb = os.freemem() / (1024 * 1024);
+  const usedMb = Math.max(0, totalMb - freeMb);
+  const pct = totalMb > 0 ? ((usedMb / totalMb) * 100).toFixed(1) : '0.0';
+  return `Total: ${totalMb.toFixed(1)} MB\nUsed:  ${usedMb.toFixed(1)} MB (${pct}%)\nFree:  ${freeMb.toFixed(1)} MB`;
+}
+
+function formatNetStatsOutput() {
+  const ifaces = os.networkInterfaces();
+  const lines = [];
+  for (const [name, entries] of Object.entries(ifaces)) {
+    if (!Array.isArray(entries)) continue;
+    const addrs = entries.filter((e) => !e.internal).map((e) => `${e.family}:${e.address}`);
+    if (addrs.length > 0) lines.push(`${name}: ${addrs.join(', ')}`);
+  }
+  return lines.length > 0 ? lines.join('\n') : 'No active external network interfaces.';
+}
+
+function formatBatteryOutput() {
+  if (os.platform() === 'linux') {
+    try {
+      const supplyDir = '/sys/class/power_supply';
+      if (fs.existsSync(supplyDir)) {
+        const bats = fs.readdirSync(supplyDir).filter((n) => n.startsWith('BAT'));
+        if (bats.length > 0) {
+          const capPath = path.join(supplyDir, bats[0], 'capacity');
+          const statusPath = path.join(supplyDir, bats[0], 'status');
+          const cap = fs.existsSync(capPath) ? fs.readFileSync(capPath, 'utf8').trim() : '?';
+          const status = fs.existsSync(statusPath) ? fs.readFileSync(statusPath, 'utf8').trim() : 'Unknown';
+          return `Battery (${bats[0]}): ${cap}% (${status})`;
+        }
+      }
+    } catch {}
+  }
+  return 'AC Desktop Power (Online)';
+}
+
+const CLI_WHITELIST = Object.freeze({
+  'sysinfo': Object.freeze({
     title: 'System Specs & Health',
-    handler: () => {
-      const isWin = os.platform() === 'win32';
-      const totalMemGb = (os.totalmem() / (1024 ** 3)).toFixed(1);
-      const freeMemGb = (os.freemem() / (1024 ** 3)).toFixed(1);
-      const usedMemGb = (totalMemGb - freeMemGb).toFixed(1);
-      const uptimeHrs = Math.floor(os.uptime() / 3600);
-      const uptimeMins = Math.floor((os.uptime() % 3600) / 60);
-      const osDesc = isWin
-        ? `Windows ${os.release()} (${os.arch()})`
-        : `Linux ${os.release()} (${os.arch()})`;
-      const uptimeDesc = `up ${uptimeHrs} hour${uptimeHrs === 1 ? '' : 's'}, ${uptimeMins} minute${uptimeMins === 1 ? '' : 's'}`;
-      const memDesc = `RAM: ${usedMemGb}GB / ${totalMemGb}GB (free: ${freeMemGb}GB)`;
-      return `OS: ${osDesc}\nUptime: ${uptimeDesc}\n${memDesc}`;
-    },
-    cmd: 'echo "OS: $(uname -srm 2>/dev/null || uname -a)"; echo "Uptime: $(uptime -p 2>/dev/null || uptime)"; free -h 2>/dev/null | awk \'/Mem:/ {print "RAM: "$3" / "$2" (free: "$4")"}\'; df -h / 2>/dev/null | awk \'NR==2 {print "Disk (/): "$3" / "$2" ("$5" used)"}\'',
-    cmdWin: 'powershell -NoProfile -NonInteractive -Command "echo \"OS: Windows $([System.Environment]::OSVersion.Version) ($([System.Environment]::GetEnvironmentVariable(\'PROCESSOR_ARCHITECTURE\')))\"; echo \"Uptime: $((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime)\"; Get-CimInstance Win32_OperatingSystem | ForEach-Object { \'RAM: \' + [Math]::Round(($_.TotalVisibleMemorySize - $_.FreePhysicalMemory)/1024/1024, 1) + \'GB / \' + [Math]::Round($_.TotalVisibleMemorySize/1024/1024, 1) + \'GB\' }"',
-  },
-  'mem': {
+    handler: formatSysinfoOutput,
+  }),
+  'mem': Object.freeze({
     title: 'Memory & Swap Telemetry',
-    cmd: 'free -h',
-    cmdWin: 'powershell -NoProfile -NonInteractive -Command "Get-CimInstance Win32_OperatingSystem | ForEach-Object { $tot=[Math]::Round($_.TotalVisibleMemorySize/1024,1); $fr=[Math]::Round($_.FreePhysicalMemory/1024,1); [PSCustomObject]@{ \'Total(MB)\'=$tot; \'Used(MB)\'=[Math]::Round($tot-$fr,1); \'Free(MB)\'=$fr; \'Usage(%)\'=[Math]::Round((($tot-$fr)/$tot)*100,1) } } | Format-Table -AutoSize"',
-  },
-  'disk': {
+    handler: formatMemOutput,
+  }),
+  'disk': Object.freeze({
     title: 'Storage & Filesystems',
-    cmd: 'df -h -x tmpfs -x devtmpfs',
-    cmdWin: 'powershell -NoProfile -NonInteractive -Command "Get-CimInstance Win32_LogicalDisk | Where-Object DriveType -eq 3 | Select-Object DeviceID, @{N=\'Size(GB)\';E={[Math]::Round($_.Size/1GB,1)}}, @{N=\'Free(GB)\';E={[Math]::Round($_.FreeSpace/1GB,1)}}, @{N=\'Used(%)\';E={[Math]::Round((($_.Size-$_.FreeSpace)/$_.Size)*100,1)}} | Format-Table -AutoSize"',
-  },
-  'top-procs': {
+    file: 'df',
+    args: Object.freeze(['-h', '-x', 'tmpfs', '-x', 'devtmpfs']),
+    fileWin: 'powershell',
+    argsWin: Object.freeze(['-NoProfile', '-NonInteractive', '-Command', "Get-CimInstance Win32_LogicalDisk | Where-Object DriveType -eq 3 | Select-Object DeviceID, @{N='Size(GB)';E={[Math]::Round($_.Size/1GB,1)}}, @{N='Free(GB)';E={[Math]::Round($_.FreeSpace/1GB,1)}}, @{N='Used(%)';E={[Math]::Round((($_.Size-$_.FreeSpace)/$_.Size)*100,1)}} | Format-Table -AutoSize"]),
+  }),
+  'top-procs': Object.freeze({
     title: 'Top CPU Processes',
-    cmd: 'ps -eo pid,comm,%cpu,%mem --sort=-%cpu | head -n 6',
-    cmdWin: 'powershell -NoProfile -NonInteractive -Command "Get-Process | Sort-Object CPU -Descending | Select-Object -First 6 Id, ProcessName, CPU, @{N=\'WorkingSet(MB)\';E={[Math]::Round($_.WorkingSet64/1MB,1)}} | Format-Table -AutoSize"',
-  },
-  'battery': {
+    file: 'ps',
+    args: Object.freeze(['-eo', 'pid,comm,%cpu,%mem', '--sort=-%cpu']),
+    transform: (out) => out.split('\n').slice(0, 6).join('\n'),
+    fileWin: 'powershell',
+    argsWin: Object.freeze(['-NoProfile', '-NonInteractive', '-Command', "Get-Process | Sort-Object CPU -Descending | Select-Object -First 6 Id, ProcessName, CPU, @{N='WorkingSet(MB)';E={[Math]::Round($_.WorkingSet64/1MB,1)}} | Format-Table -AutoSize"]),
+  }),
+  'battery': Object.freeze({
     title: 'Power & Battery',
-    cmd: 'upower -i $(upower -e 2>/dev/null | grep battery | head -n 1) 2>/dev/null | grep -E "state|percentage|time to" || cat /sys/class/power_supply/BAT*/capacity 2>/dev/null && echo "%" || echo "AC Desktop Power (Online)"',
-    cmdWin: 'powershell -NoProfile -NonInteractive -Command "$b = Get-CimInstance Win32_Battery; if ($b) { [PSCustomObject]@{ Status = switch($b.BatteryStatus){1{\'Discharging\'} 2{\'AC Connected\'} 3{\'Fully Charged\'} 4{\'Low\'} default{\'Online\'}}; \'Level(%)\' = $b.EstimatedChargeRemaining } | Format-List } else { \'AC Desktop Power (Online)\' }"',
-  },
-  'net-stats': {
+    handler: formatBatteryOutput,
+  }),
+  'net-stats': Object.freeze({
     title: 'Network Interfaces',
-    cmd: 'ip -brief addr 2>/dev/null || ip route get 1.1.1.1 2>/dev/null || hostname -I',
-    cmdWin: 'powershell -NoProfile -NonInteractive -Command "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -notmatch \'Loopback\' } | Select-Object InterfaceAlias, IPAddress, PrefixOrigin | Format-Table -AutoSize"',
-  },
-  'ports': {
+    handler: formatNetStatsOutput,
+  }),
+  'ports': Object.freeze({
     title: 'Active Ports & Services',
-    cmd: 'ss -tlpn 2>/dev/null | grep -E "8766|3000|5173" || echo "Soko Bridge active on :8766"',
-    cmdWin: 'netstat -ano | findstr 8766 2>nul || echo Soko Bridge active on :8766',
-  },
-  'git-status': {
+    file: 'ss',
+    args: Object.freeze(['-tlpn']),
+    transform: (out) => {
+      const matched = out.split('\n').filter((l) => /:(8766|3000|5173)\b/.test(l));
+      return matched.length > 0 ? matched.join('\n') : 'Soko Bridge active on :8766';
+    },
+    fileWin: 'netstat',
+    argsWin: Object.freeze(['-ano']),
+  }),
+  'git-status': Object.freeze({
     title: 'Git Status & Workspace',
-    cmd: 'git status -s && git log -1 --oneline 2>/dev/null',
-    cmdWin: 'git status -s & git log -1 --oneline 2>nul',
-  },
-  'status': {
+    asyncHandler: async (opts) => {
+      const st = await runExecFileText('git', ['status', '-s'], opts);
+      const lg = await runExecFileText('git', ['log', '-1', '--oneline'], opts);
+      const parts = [st.stdout.trim(), lg.stdout.trim()].filter(Boolean);
+      return { error: st.error && lg.error ? st.error : null, stdout: parts.join('\n'), stderr: st.stderr || lg.stderr };
+    },
+  }),
+  'status': Object.freeze({
     title: 'Antigravity Status',
-    cmd: 'agy status 2>/dev/null || (node -v && git branch --show-current)',
-    cmdWin: 'agy status 2>nul || (node -v & git branch --show-current 2>nul)',
-  },
-  'agy-status': {
+    asyncHandler: async (opts) => {
+      const agy = await runExecFileText('agy', ['status'], opts);
+      if (!agy.error && agy.stdout.trim()) return agy;
+      const br = await runExecFileText('git', ['branch', '--show-current'], opts);
+      return { error: null, stdout: [process.version, br.stdout.trim()].filter(Boolean).join('\n'), stderr: '' };
+    },
+  }),
+  'agy-status': Object.freeze({
     title: 'Antigravity Status',
-    cmd: 'agy status 2>/dev/null || (node -v && git branch --show-current)',
-    cmdWin: 'agy status 2>nul || (node -v & git branch --show-current 2>nul)',
-  },
-  'test': {
-    title: 'Integration Test Suite',
-    cmd: 'node tests/test_integration.js',
-    cmdWin: 'node tests/test_integration.js',
-  },
-  'agy-test': {
-    title: 'Integration Test Suite',
-    cmd: 'node tests/test_integration.js',
-    cmdWin: 'node tests/test_integration.js',
-  },
-};
+    asyncHandler: async (opts) => {
+      const agy = await runExecFileText('agy', ['status'], opts);
+      if (!agy.error && agy.stdout.trim()) return agy;
+      const br = await runExecFileText('git', ['branch', '--show-current'], opts);
+      return { error: null, stdout: [process.version, br.stdout.trim()].filter(Boolean).join('\n'), stderr: '' };
+    },
+  }),
+});
 
 /**
  * Validates inbound packet framing, magic bytes, clock drift, and safe packetId format.
@@ -3480,16 +3671,20 @@ function openFileOrFolder(targetPath) {
     return;
   }
   const platform = process.platform;
-  let cmd = null;
+  let file = null;
+  let args = [];
   if (platform === 'linux') {
-    cmd = `xdg-open "${targetPath}"`;
+    file = 'xdg-open';
+    args = [targetPath];
   } else if (platform === 'darwin') {
-    cmd = `open "${targetPath}"`;
+    file = 'open';
+    args = [targetPath];
   } else if (platform === 'win32') {
-    cmd = `start "" "${targetPath}"`;
+    file = 'explorer.exe';
+    args = [targetPath];
   }
-  if (cmd) {
-    exec(cmd, (err) => {
+  if (file) {
+    execFile(file, args, { shell: false }, (err) => {
       if (err) console.warn('[Bridge] Open error:', err.message);
       else console.log(`[Bridge] Opened: ${targetPath}`);
     });
@@ -3906,13 +4101,34 @@ function sendWsPacket(socket, packet) {
   sendSerializedWsFrame(socket, payloadStr);
 }
 
-// Broadcast packet to all clients (optionally excluding sender)
+// Broadcast packet to all clients (optionally excluding sender), enforcing per-device scopes (Step 11 / S-04)
+function isClientAllowedBroadcast(client, packet) {
+  if (!client) return false;
+  if (client.isLocalDesktop) return true;
+  const type = packet.packetType || '';
+  const isPrivate = /^(AGENT_|TOKEN_STATS_|CLI_|FILE_|NOTIFICATION_POST$)/.test(type);
+  if (!isPrivate) return true;
+  if (!client.isAuthorized || !client.deviceId) return false;
+  if (type.startsWith('AGENT_')) {
+    return trustStore.hasScope(client.deviceId, 'agent.read');
+  }
+  if (type.startsWith('CLI_')) {
+    return remoteFeatures.remoteCliEnabled === true && trustStore.hasScope(client.deviceId, 'cli.read');
+  }
+  if (type.startsWith('TOKEN_STATS_')) {
+    return trustStore.hasScope(client.deviceId, 'telemetry.read');
+  }
+  if (type === 'NOTIFICATION_POST' && packet.payload && packet.payload.packageName === 'com.soko.cli') {
+    return remoteFeatures.remoteCliEnabled === true && trustStore.hasScope(client.deviceId, 'cli.read');
+  }
+  return true;
+}
+
 function broadcastPacket(packet, senderSocket = null) {
   const payloadStr = JSON.stringify(packet);
-  const privateType = /^(AGENT_|TOKEN_STATS_|CLI_|FILE_|NOTIFICATION_POST$)/.test(packet.packetType || '');
 
   for (const client of Array.from(activeClients)) {
-    if (client !== senderSocket && isSocketOpen(client) && (!privateType || client.isAuthorized)) {
+    if (client !== senderSocket && isSocketOpen(client) && isClientAllowedBroadcast(client, packet)) {
       sendSerializedWsFrame(client, payloadStr);
     }
   }
@@ -4200,8 +4416,9 @@ function createWebSocketServer(server, scheme = 'http') {
 function handleWsMessage(socket, messageStr) {
   try {
     let packet = JSON.parse(messageStr);
-    // Local trust flag — NEVER read from client-supplied JSON (prevents _replayChecked spoofing)
+    // Local trust flags — NEVER read from client-supplied JSON (prevents _replayChecked / encrypted spoofing)
     let replayChecked = false;
+    let isEncryptedEnvelope = false;
 
     // End-to-End Encryption Layer: Decrypt ENCRYPTED_PACKET only for the authenticated socket's own device.
     // Step 08: Never fall back to packet.deviceId or global pairedDevice.id, and share replay state per device+epoch
@@ -4251,18 +4468,36 @@ function handleWsMessage(socket, messageStr) {
           socket.cipherEpoch = epoch;
         }
         const decrypted = socket.envelopeCipher.decrypt(packet);
+        const envelopePayload = decrypted.payload;
+        const payloadType = envelopePayload && typeof envelopePayload === 'object' && !Array.isArray(envelopePayload)
+          ? (envelopePayload.type || envelopePayload.packetType)
+          : null;
+        const outerMetaKeys = new Set(['type', 'packetType', 'payload', 'token', 'deviceId', 'magic', 'version', 'packetId', 'timestamp', 'encrypted']);
+        const shouldUnwrap = Boolean(
+          envelopePayload &&
+          typeof envelopePayload === 'object' &&
+          !Array.isArray(envelopePayload) &&
+          payloadType &&
+          (!decrypted.innerType || decrypted.innerType === payloadType) &&
+          envelopePayload.payload &&
+          typeof envelopePayload.payload === 'object' &&
+          !Array.isArray(envelopePayload.payload) &&
+          Object.keys(envelopePayload).every((k) => outerMetaKeys.has(k))
+        );
+        const unwrappedPayload = shouldUnwrap ? envelopePayload.payload : envelopePayload;
         packet = {
           magic: packet.magic || 'SK',
           version: packet.version || 1,
           packetId: decrypted.packetId,
           timestamp: decrypted.timestamp,
-          packetType: decrypted.innerType || (decrypted.payload && (decrypted.payload.type || decrypted.payload.packetType)) || 'DECRYPTED_PAYLOAD',
-          payload: decrypted.payload,
+          packetType: decrypted.innerType || payloadType || 'DECRYPTED_PAYLOAD',
+          payload: unwrappedPayload,
           token: socket.token,
           deviceId: socket.deviceId,
           encrypted: true,
         };
         replayChecked = true;
+        isEncryptedEnvelope = true;
       } catch (decErr) {
         console.warn(`[Security Alert] Decryption failed for incoming ENCRYPTED_PACKET: ${decErr.message}`);
         sendWsPacket(socket, {
@@ -4724,8 +4959,19 @@ function handleWsMessage(socket, messageStr) {
       return;
     }
 
-    // Desktop approval decision
+    // Desktop approval decision (Step 11: owner-only)
     if (packet.packetType === 'PAIR_DECISION') {
+      if (!socket.isLocalDesktop) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'OWNER_ONLY', action: 'PAIR_DECISION', error: 'Only the desktop owner can approve or deny pairing requests.' },
+        });
+        return;
+      }
       const { deviceId, approved } = packet.payload || {};
       let pending = pendingPairRequests.get(deviceId);
       if (!pending && pendingPairRequests.size === 1) {
@@ -4844,6 +5090,7 @@ function handleWsMessage(socket, messageStr) {
               requiresPairing: false,
               certFingerprint: tlsEngine.getFingerprint(),
               tlsEnabled: true,
+              remoteFeatures: getPublicRemoteFeaturesSummary(),
             },
           });
         } else {
@@ -4867,48 +5114,65 @@ function handleWsMessage(socket, messageStr) {
       return;
     }
 
-    // Unpair request from phone or desktop
+    // Unpair request from phone or desktop (Step 11: owner or self-only + immediate socket close)
     if (packet.packetType === 'UNPAIR_REQUEST') {
-      const deviceId = packet.payload?.deviceId || socket.deviceId || (pairedDevice ? pairedDevice.id : null);
+      const isOwner = Boolean(socket.isLocalDesktop);
+      if (!isOwner && (!socket.isAuthorized || !socket.deviceId)) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'unauthorized', code: 'UNAUTHORIZED', action: 'UNPAIR_REQUEST', error: 'Authorized device or desktop owner required.' },
+        });
+        return;
+      }
+      const requestedDeviceId = packet.payload?.deviceId || null;
+      if (!isOwner && requestedDeviceId && requestedDeviceId !== socket.deviceId) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'FORBIDDEN', action: 'UNPAIR_REQUEST', error: 'Devices can only unpair themselves.' },
+        });
+        return;
+      }
+      const deviceId = isOwner
+        ? (requestedDeviceId || (pairedDevice ? pairedDevice.id : null))
+        : socket.deviceId;
+      const aliasIds = deviceId ? getDeviceAliasIds(deviceId) : new Set();
+
       if (deviceId && trustedDevices.has(deviceId)) {
         deleteTrustedDeviceAndAliases(deviceId);
         saveTrustStore(trustedDevices);
         console.log(`[Security] Unpaired device: ${deviceId}`);
       }
-      if (packet.payload?.forget || socket.isLocalDesktop) {
+      if (isOwner && packet.payload?.forget) {
         if (deviceId && trustedDevices.has(deviceId)) {
           deleteTrustedDeviceAndAliases(deviceId);
-        } else {
+        } else if (!requestedDeviceId) {
           clearAllReplayState();
           trustedDevices.clear();
         }
         saveTrustStore(trustedDevices);
         console.log('[Security] Cleared trust store credentials on unpair/forget.');
       }
-      deauthorizeSocket(socket);
-      pairedDevice = null;
 
-      // De-authorize and notify all remote client sockets
-      for (const client of activeClients) {
-        if (!client.isLocalDesktop) {
-          deauthorizeSocket(client);
-          sendWsPacket(client, {
-            magic: 'SK',
-            version: 1,
-            packetId: Date.now(),
-            timestamp: Date.now(),
-            packetType: 'DEVICE_UNPAIRED',
-            payload: {
-              success: true,
-              deviceId,
-              reason: packet.payload?.reason || 'Device unpaired and forgotten by peer',
-            },
-          });
+      if (isOwner && (!deviceId || (packet.payload?.forget && !requestedDeviceId))) {
+        pairedDevice = null;
+        revokeAllDeviceSockets({ deviceId, reason: packet.payload?.reason || 'Device unpaired and forgotten by desktop' }, 4001, 'DEVICE_UNPAIRED');
+      } else {
+        if (pairedDevice && (!deviceId || aliasIds.has(pairedDevice.id))) {
+          pairedDevice = null;
         }
+        revokeDeviceSockets(aliasIds, { reason: packet.payload?.reason || 'Device unpaired and forgotten by peer' }, 4001, 'DEVICE_UNPAIRED');
       }
 
       const remainingDiscovered = getDiscoveredUnpairedDevices();
-      // Broadcast cleared pairedDevice to all clients
+      // Broadcast updated pairedDevice to remaining clients
       broadcastPacket({
         magic: 'SK',
         version: 1,
@@ -4919,26 +5183,40 @@ function handleWsMessage(socket, messageStr) {
           status: 'online',
           service: 'Soko Connection Bridge',
           version: appVersion,
-          pairedDevice: null,
-          requiresPairing: true,
+          pairedDevice: pairedDevice && pairedDevice.isAuthorized ? pairedDevice : null,
+          requiresPairing: !pairedDevice || !pairedDevice.isAuthorized,
           discoveredDevice: remainingDiscovered[0] || null,
           discoveredDevices: remainingDiscovered,
+          remoteFeatures: getPublicRemoteFeaturesSummary(),
         },
       });
 
-      sendWsPacket(socket, {
-        magic: 'SK',
-        version: 1,
-        packetId: Date.now(),
-        timestamp: Date.now(),
-        packetType: 'UNPAIR_CONFIRM',
-        payload: { success: true },
-      });
+      if (isOwner) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'UNPAIR_CONFIRM',
+          payload: { success: true, deviceId },
+        });
+      }
       return;
     }
 
-    // Regenerate PIN packet from desktop
+    // Regenerate PIN packet from desktop (Step 11: owner-only)
     if (packet.packetType === 'REGENERATE_PIN') {
+      if (!socket.isLocalDesktop) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'OWNER_ONLY', action: 'REGENERATE_PIN', error: 'Only the desktop owner can regenerate the pairing PIN.' },
+        });
+        return;
+      }
       activeSasPin = generateRandomPin();
       console.log(`[Security] New SAS PIN generated by desktop: ${activeSasPin}`);
       sendWsPacket(socket, {
@@ -4993,34 +5271,44 @@ function handleWsMessage(socket, messageStr) {
       return;
     }
 
-    // Revoke all sessions packet (Desktop manual security action)
+    // Revoke all sessions packet (Step 11: owner-only + one-use confirmation + immediate socket close)
     if (packet.packetType === 'REVOKE_ALL_SESSIONS') {
-      if (!socket.isAuthorized && !socket.isLocalDesktop) {
+      if (!socket.isLocalDesktop) {
         sendWsPacket(socket, {
           magic: 'SK',
           version: 1,
           packetId: Date.now(),
           timestamp: Date.now(),
           packetType: 'SECURITY_ALERT',
-          payload: { action: 'REVOKE_ALL_SESSIONS', error: 'UNAUTHORIZED' },
+          payload: { status: 'forbidden', code: 'OWNER_ONLY', action: 'REVOKE_ALL_SESSIONS', error: 'Only the desktop owner can revoke all sessions.' },
+        });
+        return;
+      }
+      const confirmResult = confirmationManager.consume({
+        confirmationId: packet.payload?.confirmationId,
+        action: 'auth.revoke_all',
+        principalKey: 'owner',
+        target: '*',
+      });
+      if (!confirmResult.ok) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: {
+            status: 'forbidden',
+            code: confirmResult.code,
+            action: 'REVOKE_ALL_SESSIONS',
+            error: 'Valid one-use desktop confirmation required to revoke all sessions.',
+          },
         });
         return;
       }
       const count = tokenManager.revokeAllSessions();
       clearAllReplayState();
-      for (const client of activeClients) {
-        if (!client.isLocalDesktop) {
-          deauthorizeSocket(client);
-          sendWsPacket(client, {
-            magic: 'SK',
-            version: 1,
-            packetId: Date.now(),
-            timestamp: Date.now(),
-            packetType: 'DEVICE_UNPAIRED',
-            payload: { reason: 'All paired sessions have been revoked by the desktop user' },
-          });
-        }
-      }
+      revokeAllDeviceSockets({ reason: 'All paired sessions have been revoked by the desktop user' }, 4001, 'ALL_SESSIONS_REVOKED');
       pairedDevice = null;
       activeSasPin = generateRandomPin();
       pendingPairRequests.clear();
@@ -5046,6 +5334,7 @@ function handleWsMessage(socket, messageStr) {
           requiresPairing: true,
           certFingerprint: tlsEngine.getFingerprint(),
           tlsEnabled: true,
+          remoteFeatures: getPublicRemoteFeaturesSummary(),
         },
       });
       console.log(`[Security] Revoked all paired sessions (${count} total). PIN refreshed.`);
@@ -5060,7 +5349,7 @@ function handleWsMessage(socket, messageStr) {
       return;
     }
 
-    // Native Token Stats query (Strictly Protected: requires pairing)
+    // Native Token Stats query (Step 11: telemetry.read scope)
     if (packet.packetType === 'FETCH_TOKEN_STATS') {
       if (!socket.isAuthorized) {
         console.warn(`[Security Alert] Blocked FETCH_TOKEN_STATS from unauthorized socket ${socket.remoteAddress}`);
@@ -5078,6 +5367,17 @@ function handleWsMessage(socket, messageStr) {
         });
         return;
       }
+      if (!isRemoteScopeAllowed(resolveWsAuthorizedOwner(socket), 'telemetry.read')) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'SCOPE_DENIED', action: 'FETCH_TOKEN_STATS', error: "Missing required scope 'telemetry.read'." },
+        });
+        return;
+      }
       const stats = scanNativeTokenUsage();
       sendWsPacket(socket, {
         magic: 'SK',
@@ -5090,7 +5390,7 @@ function handleWsMessage(socket, messageStr) {
       return;
     }
 
-    // Live Agent Activity query (Strictly Protected: requires pairing)
+    // Live Agent Activity query (Step 11: agent.read scope)
     if (packet.packetType === 'FETCH_AGENT_ACTIVITY' || packet.packetType === 'FETCH_AGENT_SESSIONS') {
       if (!socket.isAuthorized) {
         console.warn(`[Security Alert] Blocked ${packet.packetType} from unauthorized socket ${socket.remoteAddress}`);
@@ -5105,6 +5405,17 @@ function handleWsMessage(socket, messageStr) {
             action: packet.packetType,
             error: 'Unauthorized: Complete SAS PIN pairing to view agent telemetry.'
           },
+        });
+        return;
+      }
+      if (!isRemoteScopeAllowed(resolveWsAuthorizedOwner(socket), 'agent.read')) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'SCOPE_DENIED', action: packet.packetType, error: "Missing required scope 'agent.read'." },
         });
         return;
       }
@@ -5131,17 +5442,37 @@ function handleWsMessage(socket, messageStr) {
       return;
     }
 
-    // Set Focused Agent Session (manual session switch / lock)
+    // Set Focused Agent Session (Step 11: owner-only HUD mutation)
     if (packet.packetType === 'SET_FOCUSED_AGENT_SESSION') {
-      if (!socket.isAuthorized) return;
+      if (!socket.isLocalDesktop) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'OWNER_ONLY', action: 'SET_FOCUSED_AGENT_SESSION', error: 'Only the desktop owner can change the focused HUD session.' },
+        });
+        return;
+      }
       focusedSessionId = packet.payload?.sessionId || null;
       broadcastAgentActivity();
       return;
     }
 
-    // Simulate Agent Activity (for live user testing & UI previews)
+    // Simulate Agent Activity (Step 11: owner-only)
     if (packet.packetType === 'SIMULATE_AGENT_ACTIVITY') {
-      if (!socket.isAuthorized) return;
+      if (!socket.isLocalDesktop) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'OWNER_ONLY', action: 'SIMULATE_AGENT_ACTIVITY', error: 'Only the desktop owner can simulate agent activity.' },
+        });
+        return;
+      }
       simulateAgent(packet.payload?.agent, packet.payload?.detail, packet.payload?.durationMs);
       return;
     }
@@ -5180,6 +5511,18 @@ function handleWsMessage(socket, messageStr) {
           timestamp: Date.now(),
           packetType: 'SECURITY_ALERT',
           payload: { status: 'unauthorized', error: 'Pairing required to view agent transcript.' },
+        });
+        return;
+      }
+      const wsReadOwner = resolveWsAuthorizedOwner(socket);
+      if (!isRemoteScopeAllowed(wsReadOwner, 'agent.read')) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'SCOPE_DENIED', action: packet.packetType, error: "Missing required scope 'agent.read'." },
         });
         return;
       }
@@ -5224,7 +5567,7 @@ function handleWsMessage(socket, messageStr) {
       return;
     }
 
-    // Dispatch User Prompt to Agent Session (Privileged)
+    // Dispatch User Prompt to Agent Session (Step 11: scoped, toggled, encrypted, workspace-bound, destructive-confirmed)
     if (packet.packetType === 'AGENT_SEND_PROMPT') {
       if (!socket.isAuthorized) {
         sendWsPacket(socket, {
@@ -5237,17 +5580,45 @@ function handleWsMessage(socket, messageStr) {
         });
         return;
       }
-      if (!socket.isLocalDesktop && !socket.encrypted && packet.encrypted !== true) {
+      const wsOwner = resolveWsAuthorizedOwner(socket);
+      if (!wsOwner) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'unauthorized', error: 'Authorized identity required to dispatch prompts.' },
+        });
+        return;
+      }
+      if (!wsOwner.isLoopback && !socket.encrypted && !isEncryptedEnvelope) {
         sendWsPacket(socket, {
           magic: 'SK', version: 1, packetId: Date.now(), timestamp: Date.now(),
           packetType: 'AGENT_PROMPT_RESULT',
-          payload: { success: false, error: 'A secure paired session is required to send an instruction.' },
+          payload: { success: false, code: 'SECURE_CHANNEL_REQUIRED', error: 'A secure encrypted paired session is required to send an instruction.' },
+        });
+        return;
+      }
+      if (!wsOwner.isLoopback && !remoteFeatures.remoteAgentDispatchEnabled) {
+        sendWsPacket(socket, {
+          magic: 'SK', version: 1, packetId: Date.now(), timestamp: Date.now(),
+          packetType: 'AGENT_PROMPT_RESULT',
+          payload: { success: false, code: 'FEATURE_DISABLED', error: 'Remote agent dispatch is disabled in desktop security settings.' },
+        });
+        return;
+      }
+      if (!isRemoteScopeAllowed(wsOwner, 'agent.prompt')) {
+        sendWsPacket(socket, {
+          magic: 'SK', version: 1, packetId: Date.now(), timestamp: Date.now(),
+          packetType: 'AGENT_PROMPT_RESULT',
+          payload: { success: false, code: 'SCOPE_DENIED', error: "Missing required scope 'agent.prompt'." },
         });
         return;
       }
       const sId = packet.payload?.sessionId || currentAgentActivity.sessionId;
       const prompt = packet.payload?.prompt;
-      if (!agentSessionManager || !sId || !prompt) {
+      if (!agentSessionManager || !sId || !prompt || typeof prompt !== 'string') {
         sendWsPacket(socket, {
           magic: 'SK',
           version: 1,
@@ -5258,8 +5629,32 @@ function handleWsMessage(socket, messageStr) {
         });
         return;
       }
+      if (!wsOwner.isLoopback && isDestructivePrompt(prompt)) {
+        const confirmResult = confirmationManager.consume({
+          confirmationId: packet.payload?.confirmationId,
+          action: 'agent.destructive_prompt',
+          principalKey: wsOwner.deviceKey,
+          target: JSON.stringify({ sessionId: sId, promptSha256: sha256Hex(prompt) }),
+        });
+        if (!confirmResult.ok) {
+          sendWsPacket(socket, {
+            magic: 'SK',
+            version: 1,
+            packetId: Date.now(),
+            timestamp: Date.now(),
+            packetType: 'AGENT_PROMPT_RESULT',
+            payload: {
+              success: false,
+              code: confirmResult.code,
+              error: 'Destructive remote prompt requires a valid one-use desktop confirmation.',
+            },
+          });
+          return;
+        }
+      }
 
-      agentSessionManager.dispatchPrompt(sId, prompt)
+      const dispatchOpts = wsOwner.isLoopback ? {} : { approvedWorkspaces: remoteFeatures.approvedWorkspaces };
+      agentSessionManager.dispatchPrompt(sId, prompt, dispatchOpts)
         .then((result) => {
           sendWsPacket(socket, {
             magic: 'SK',
@@ -5278,7 +5673,7 @@ function handleWsMessage(socket, messageStr) {
             packetId: Date.now(),
             timestamp: Date.now(),
             packetType: 'AGENT_PROMPT_RESULT',
-            payload: { success: false, error: err.message },
+            payload: { success: false, ...(err.code ? { code: err.code } : {}), error: err.message },
           });
         });
       return;
@@ -5346,10 +5741,61 @@ function handleWsMessage(socket, messageStr) {
       return;
     }
 
-    // Remote CLI execution over WebSocket
+    // Remote CLI execution over WebSocket (Step 11: toggle + cli.read scope + no arbitrary args)
     if (packet.packetType === 'CLI_EXECUTE') {
-      const command = packet.payload?.command || (packet.payload?.commandId ? packet.payload.commandId.replace(/^(cmd-|agy-)/, '') : 'sysinfo');
-      executeWhitelistedCli(command);
+      const wsOwner = resolveWsAuthorizedOwner(socket);
+      if (!wsOwner) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'unauthorized', action: 'CLI_EXECUTE', error: 'Authorized identity required.' },
+        });
+        return;
+      }
+      const payloadObj = packet.payload && typeof packet.payload === 'object' ? packet.payload : {};
+      if (
+        Object.prototype.hasOwnProperty.call(payloadObj, 'args') ||
+        Object.prototype.hasOwnProperty.call(payloadObj, 'argv') ||
+        Object.prototype.hasOwnProperty.call(payloadObj, 'flags') ||
+        Object.prototype.hasOwnProperty.call(payloadObj, 'params')
+      ) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'CLI_ARGS_REJECTED', action: 'CLI_EXECUTE', error: 'Arbitrary CLI arguments are not permitted.' },
+        });
+        return;
+      }
+      if (!wsOwner.isLoopback && !remoteFeatures.remoteCliEnabled) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'FEATURE_DISABLED', action: 'CLI_EXECUTE', error: 'Remote CLI is disabled in desktop security settings.' },
+        });
+        return;
+      }
+      if (!isRemoteScopeAllowed(wsOwner, 'cli.read')) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'SCOPE_DENIED', action: 'CLI_EXECUTE', error: "Missing required scope 'cli.read'." },
+        });
+        return;
+      }
+      const rawCommand = payloadObj.command || (typeof payloadObj.commandId === 'string' ? payloadObj.commandId.replace(/^(cmd-|agy-)/, '') : 'sysinfo');
+      executeWhitelistedCli(rawCommand);
       return;
     }
 
@@ -5458,16 +5904,18 @@ function handleWsMessage(socket, messageStr) {
  * 4. WebSocket & HTTP parity
  */
 function executeWhitelistedCli(command, onFinished = null) {
-  const whitelisted = CLI_WHITELIST[command];
+  const isValidKey = typeof command === 'string' && Object.prototype.hasOwnProperty.call(CLI_WHITELIST, command);
+  const whitelisted = isValidKey ? CLI_WHITELIST[command] : null;
   if (!whitelisted) {
-    console.warn(`[Security Alert] Unauthorized CLI command attempt blocked: '${command}'`);
+    const safeLabel = typeof command === 'string' ? command.slice(0, 40) : '<invalid>';
+    console.warn(`[Security Alert] Unauthorized CLI command attempt blocked: '${safeLabel}'`);
     const errPayload = {
-      commandId: `cmd-${command}`,
+      commandId: `cmd-${safeLabel}`,
       title: 'Security Alert',
       status: 'failed',
       startedAt: Date.now(),
-      lastOutputLine: `Security violation: Command '${command}' not permitted in execution whitelist.`,
-      output: `Security violation: Command '${command}' not permitted in execution whitelist.`,
+      lastOutputLine: `Security violation: Command '${safeLabel}' not permitted in execution whitelist.`,
+      output: `Security violation: Command '${safeLabel}' not permitted in execution whitelist.`,
       exitCode: 403,
     };
     broadcastPacket({
@@ -5501,132 +5949,104 @@ function executeWhitelistedCli(command, onFinished = null) {
     },
   });
 
-  const isWin = os.platform() === 'win32';
-  if (isWin && typeof whitelisted.handler === 'function') {
-    try {
-      const output = whitelisted.handler();
-      const lines = output.split('\n').map((l) => l.trim()).filter(Boolean);
-      const firstLine = lines[0] || output;
-      const successPayload = {
-        commandId: `cmd-${command}`,
-        title: whitelisted.title,
-        command: command,
-        status: 'completed',
-        startedAt: Date.now() - 50,
-        lastOutputLine: firstLine,
-        output: output,
-        exitCode: 0,
-      };
-      broadcastPacket({
-        magic: 'SK',
-        version: 1,
-        packetId: Date.now(),
-        timestamp: Date.now(),
-        packetType: 'CLI_OUTPUT_STREAM',
-        payload: successPayload,
-      });
-      if (onFinished) onFinished(200, { success: true, ...successPayload });
-      return;
-    } catch (e) {
-      // Fallback to shell execution below
+  const emitResult = (error, stdout, stderr, isTimeout = false) => {
+    let fullOutput = (stdout || '').trim();
+    if (typeof whitelisted.transform === 'function' && fullOutput) {
+      fullOutput = whitelisted.transform(fullOutput).trim();
     }
-  }
+    if (!fullOutput && stderr) fullOutput = (stderr || '').trim();
 
-  const shellCmd = isWin && whitelisted.cmdWin ? whitelisted.cmdWin : whitelisted.cmd;
-  if (!shellCmd) {
-    const successPayload = {
+    if (isTimeout) {
+      fullOutput = 'Command timed out after 6 seconds (terminated to prevent hanging).';
+    } else if (!fullOutput) {
+      fullOutput = 'Command completed successfully (zero output returned).';
+    }
+
+    const lines = fullOutput.split('\n').map((l) => l.trim()).filter(Boolean);
+    const firstLine = lines[0] || fullOutput;
+    const isFailed = Boolean(error && !isTimeout && error.code !== 0);
+    const finishPayload = {
       commandId: `cmd-${command}`,
       title: whitelisted.title,
       command: command,
-      status: 'completed',
-      startedAt: Date.now() - 500,
-      lastOutputLine: 'Command executed with 0 errors.',
-      output: 'Task completed successfully.',
-      exitCode: 0,
+      status: isFailed ? 'failed' : 'completed',
+      startedAt: Date.now(),
+      lastOutputLine: firstLine,
+      output: fullOutput,
+      exitCode: error ? (typeof error.code === 'number' ? error.code : 1) : 0,
     };
+
     broadcastPacket({
       magic: 'SK',
       version: 1,
       packetId: Date.now(),
       timestamp: Date.now(),
       packetType: 'CLI_OUTPUT_STREAM',
-      payload: successPayload,
+      payload: finishPayload,
     });
-    if (onFinished) onFinished(200, { success: true, ...successPayload });
+
+    broadcastPacket({
+      magic: 'SK',
+      version: 1,
+      packetId: Date.now(),
+      timestamp: Date.now(),
+      packetType: 'NOTIFICATION_POST',
+      payload: {
+        id: `cli-done-${command}-${Date.now()}`,
+        appName: 'Soko CLI',
+        packageName: 'com.soko.cli',
+        title: `${whitelisted.title || command}: ${isFailed ? 'Failed' : 'Completed'}`,
+        body: firstLine || (isFailed ? 'Command execution failed' : 'Command completed successfully'),
+        message: firstLine || (isFailed ? 'Command execution failed' : 'Command completed successfully'),
+        priority: isFailed ? 'high' : 'normal',
+        timestamp: Date.now(),
+        isTaskDone: true,
+        commandId: `cmd-${command}`,
+      },
+    });
+
+    if (onFinished) {
+      onFinished(isFailed ? 500 : 200, { success: !isFailed, ...finishPayload });
+    }
+  };
+
+  if (typeof whitelisted.handler === 'function') {
+    try {
+      const output = whitelisted.handler();
+      emitResult(null, output, '', false);
+    } catch (e) {
+      emitResult(e, '', e.message, false);
+    }
     return;
   }
 
-  // Execute with strict 6s timeout and 512KB buffer limit to prevent ANY hanging
-  exec(
-    shellCmd,
-    {
-      cwd: path.resolve(__dirname, '..'),
-      timeout: 6000,
-      maxBuffer: 512 * 1024,
-      env: { ...process.env, TERM: 'dumb', CI: 'true' },
-    },
-    (error, stdout, stderr) => {
-      const isTimeout = error && (error.killed || error.signal === 'SIGTERM');
-      let fullOutput = (stdout || '').trim();
-      if (!fullOutput && stderr) fullOutput = (stderr || '').trim();
+  const execOpts = {
+    cwd: path.resolve(__dirname, '..'),
+    timeout: 6000,
+    maxBuffer: 512 * 1024,
+    shell: false,
+    env: { ...process.env, TERM: 'dumb', CI: 'true' },
+  };
 
-      if (isTimeout) {
-        fullOutput = 'Command timed out after 6 seconds (terminated to prevent hanging).';
-      } else if (!fullOutput) {
-        fullOutput = 'Command completed successfully (zero output returned).';
-      }
+  if (typeof whitelisted.asyncHandler === 'function') {
+    Promise.resolve(whitelisted.asyncHandler(execOpts))
+      .then((r) => emitResult(r.error, r.stdout, r.stderr, Boolean(r.error && (r.error.killed || r.error.signal === 'SIGTERM'))))
+      .catch((e) => emitResult(e, '', e.message, false));
+    return;
+  }
 
-      // First non-empty line for single-line Dynamic Island pill
-      const lines = fullOutput.split('\n').map((l) => l.trim()).filter(Boolean);
-      const firstLine = lines[0] || fullOutput;
+  const isWin = os.platform() === 'win32';
+  const file = isWin && whitelisted.fileWin ? whitelisted.fileWin : whitelisted.file;
+  const args = isWin && whitelisted.argsWin ? Array.from(whitelisted.argsWin) : Array.from(whitelisted.args || []);
+  if (!file) {
+    emitResult(null, 'Task completed successfully.', '', false);
+    return;
+  }
 
-      const isFailed = Boolean(error && !isTimeout && (error.code !== 0));
-      const finishPayload = {
-        commandId: `cmd-${command}`,
-        title: whitelisted.title,
-        command: command,
-        status: isFailed ? 'failed' : 'completed',
-        startedAt: Date.now(),
-        lastOutputLine: firstLine,
-        output: fullOutput,
-        exitCode: error ? (error.code || 1) : 0,
-      };
-
-      broadcastPacket({
-        magic: 'SK',
-        version: 1,
-        packetId: Date.now(),
-        timestamp: Date.now(),
-        packetType: 'CLI_OUTPUT_STREAM',
-        payload: finishPayload,
-      });
-
-      // Broadcast task completion notification
-      broadcastPacket({
-        magic: 'SK',
-        version: 1,
-        packetId: Date.now(),
-        timestamp: Date.now(),
-        packetType: 'NOTIFICATION_POST',
-        payload: {
-          id: `cli-done-${command}-${Date.now()}`,
-          appName: 'Soko CLI',
-          packageName: 'com.soko.cli',
-          title: `${whitelisted.title || command}: ${isFailed ? 'Failed' : 'Completed'}`,
-          body: firstLine || (isFailed ? 'Command execution failed' : 'Command completed successfully'),
-          message: firstLine || (isFailed ? 'Command execution failed' : 'Command completed successfully'),
-          priority: isFailed ? 'high' : 'normal',
-          timestamp: Date.now(),
-          isTaskDone: true,
-          commandId: `cmd-${command}`,
-        },
-      });
-
-      if (onFinished) {
-        onFinished(isFailed ? 500 : 200, { success: !isFailed, ...finishPayload });
-      }
-    }
-  );
+  execFile(file, args, execOpts, (error, stdout, stderr) => {
+    const isTimeout = Boolean(error && (error.killed || error.signal === 'SIGTERM'));
+    emitResult(error, stdout, stderr, isTimeout);
+  });
 }
 
 /**
@@ -5889,8 +6309,251 @@ const serverHandler = (req, res, options = {}) => {
           osTrustStore: true,
           tlsFingerprint: tlsEngine.getFingerprint(),
         },
+        remoteFeatures: getPublicRemoteFeaturesSummary(),
       })
     );
+    return;
+  }
+
+  // 2a. Step 11 (S-04): Owner-only remote feature toggles & approved workspaces
+  if (url.pathname === '/api/security/remote-features' && req.method === 'GET') {
+    if (!isRequestAuthorized(req)) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner || !owner.isLoopback) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'OWNER_ONLY', error: 'Only the desktop owner can read remote feature configuration.' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ success: true, ...remoteFeatures }));
+    return;
+  }
+
+  if (url.pathname === '/api/security/remote-features' && req.method === 'POST') {
+    if (!isRequestAuthorized(req)) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner || !owner.isLoopback) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'OWNER_ONLY', error: 'Only the desktop owner can change remote feature settings.' }));
+      return;
+    }
+    readJsonBody(req, res, 32 * 1024, (data) => {
+      try {
+        if (data.remoteCliEnabled !== undefined && typeof data.remoteCliEnabled !== 'boolean') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, error: 'remoteCliEnabled must be a boolean.' }));
+          return;
+        }
+        if (data.remoteAgentDispatchEnabled !== undefined && typeof data.remoteAgentDispatchEnabled !== 'boolean') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, error: 'remoteAgentDispatchEnabled must be a boolean.' }));
+          return;
+        }
+        const next = {
+          version: 1,
+          remoteCliEnabled: data.remoteCliEnabled !== undefined ? data.remoteCliEnabled : remoteFeatures.remoteCliEnabled,
+          remoteAgentDispatchEnabled: data.remoteAgentDispatchEnabled !== undefined ? data.remoteAgentDispatchEnabled : remoteFeatures.remoteAgentDispatchEnabled,
+          approvedWorkspaces: Array.from(remoteFeatures.approvedWorkspaces),
+        };
+        if (data.approvedWorkspaces !== undefined) {
+          if (!Array.isArray(data.approvedWorkspaces) || data.approvedWorkspaces.length > 32) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ success: false, error: 'approvedWorkspaces must be an array of up to 32 directory paths.' }));
+            return;
+          }
+          const validatedDirs = [];
+          for (const wsDir of data.approvedWorkspaces) {
+            if (typeof wsDir !== 'string' || !wsDir.trim()) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ success: false, error: 'Each approved workspace must be a non-empty directory path.' }));
+              return;
+            }
+            let realDir;
+            try {
+              realDir = fs.realpathSync(wsDir.trim());
+              if (!fs.statSync(realDir).isDirectory()) throw new Error('Not a directory');
+            } catch {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ success: false, error: 'Approved workspace path does not exist or is not a directory.' }));
+              return;
+            }
+            if (!validatedDirs.includes(realDir)) validatedDirs.push(realDir);
+          }
+          next.approvedWorkspaces = validatedDirs;
+        }
+        remoteFeatures = saveRemoteFeatures(SOKO_CONFIG_DIR, next);
+        broadcastPacket({
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'BRIDGE_STATUS',
+          payload: {
+            status: 'online',
+            service: 'Soko Connection Bridge',
+            version: appVersion,
+            pairedDevice: pairedDevice && pairedDevice.isAuthorized ? pairedDevice : null,
+            requiresPairing: !pairedDevice || !pairedDevice.isAuthorized,
+            certFingerprint: tlsEngine.getFingerprint(),
+            tlsEnabled: true,
+            remoteFeatures: getPublicRemoteFeaturesSummary(),
+          },
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, ...remoteFeatures }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+    });
+    return;
+  }
+
+  // 2b. Step 11 (S-04): Owner-only per-device capability scopes
+  if (url.pathname === '/api/devices/scopes' && req.method === 'GET') {
+    if (!isRequestAuthorized(req)) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner || !owner.isLoopback) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'OWNER_ONLY', error: 'Only the desktop owner can inspect device scopes.' }));
+      return;
+    }
+    const queryDeviceId = url.searchParams.get('deviceId');
+    if (queryDeviceId) {
+      if (!trustedDevices.has(queryDeviceId)) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'Device not found.' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, deviceId: queryDeviceId, scopes: trustStore.getScopes(queryDeviceId) }));
+      return;
+    }
+    const devices = Object.create(null);
+    for (const [id] of trustedDevices.entries()) {
+      devices[id] = trustStore.getScopes(id);
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ success: true, devices }));
+    return;
+  }
+
+  if (url.pathname === '/api/devices/scopes' && req.method === 'POST') {
+    if (!isRequestAuthorized(req)) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner || !owner.isLoopback) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'OWNER_ONLY', error: 'Only the desktop owner can update device scopes.' }));
+      return;
+    }
+    readJsonBody(req, res, 32 * 1024, (data) => {
+      try {
+        const deviceId = typeof data.deviceId === 'string' ? data.deviceId.trim() : '';
+        if (!deviceId || !trustedDevices.has(deviceId)) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, error: 'Device not found in trust store.' }));
+          return;
+        }
+        const validated = validateRequestedScopes(data.scopes);
+        if (!validated.ok) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, code: 'INVALID_SCOPES', error: validated.error }));
+          return;
+        }
+        const prevScopes = trustStore.getScopes(deviceId);
+        const aliasIds = getDeviceAliasIds(deviceId);
+        const updated = trustStore.setScopes(deviceId, validated.scopes);
+        const removedAny = prevScopes.some((s) => !updated.includes(s));
+        if (removedAny) {
+          for (const client of Array.from(activeClients)) {
+            if (!client.isLocalDesktop && client.deviceId && aliasIds.has(client.deviceId)) {
+              sendWsPacket(client, {
+                magic: 'SK',
+                version: 1,
+                packetId: Date.now(),
+                timestamp: Date.now(),
+                packetType: 'SECURITY_ALERT',
+                payload: { status: 'forbidden', code: 'SCOPE_REVOKED', error: 'Device permissions were updated. Reconnect required.' },
+              });
+              closeRevokedSocket(client, 4003, 'DEVICE_SCOPES_UPDATED');
+            }
+          }
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, deviceId, scopes: updated, socketsClosed: removedAny }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+    });
+    return;
+  }
+
+  // 2c. Step 11 (S-04): Owner-only one-use destructive confirmation issuance
+  if (url.pathname === '/api/security/confirmations' && req.method === 'POST') {
+    if (!isRequestAuthorized(req)) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner || !owner.isLoopback) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'OWNER_ONLY', error: 'Only the desktop owner can issue destructive action confirmations.' }));
+      return;
+    }
+    readJsonBody(req, res, 32 * 1024, (data) => {
+      try {
+        const action = typeof data.action === 'string' ? data.action.trim() : '';
+        if (action === 'auth.revoke_all') {
+          const issued = confirmationManager.issue({
+            action: 'auth.revoke_all',
+            principalKey: 'owner',
+            target: '*',
+            ttlMs: data.ttlMs,
+          });
+          res.writeHead(201, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: true, ...issued }));
+          return;
+        }
+        if (action === 'agent.destructive_prompt') {
+          const sessionId = typeof data.sessionId === 'string' ? data.sessionId.trim() : '';
+          const prompt = typeof data.prompt === 'string' ? data.prompt : '';
+          if (!sessionId || !prompt) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ success: false, error: 'sessionId and prompt are required for agent.destructive_prompt confirmations.' }));
+            return;
+          }
+          const deviceId = typeof data.deviceId === 'string' && data.deviceId.trim() ? data.deviceId.trim() : null;
+          const principalKey = deviceId ? `device:${deviceId}` : 'owner';
+          const issued = confirmationManager.issue({
+            action: 'agent.destructive_prompt',
+            principalKey,
+            target: JSON.stringify({ sessionId, promptSha256: sha256Hex(prompt) }),
+            ttlMs: data.ttlMs,
+          });
+          res.writeHead(201, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: true, ...issued }));
+          return;
+        }
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: `Unsupported confirmation action: '${action}'.` }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+    });
     return;
   }
 
@@ -5938,8 +6601,18 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 3b. Active pairing PIN query & regeneration (Local desktop or approved context)
+  // 3b. Active pairing PIN query & regeneration (Step 11: owner-only)
   if ((url.pathname === '/api/devices/pending-pin' || url.pathname === '/api/devices/regenerate-pin') && req.method === 'POST') {
+    if (!isRequestAuthorized(req)) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner || !owner.isLoopback) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'OWNER_ONLY', error: 'Only the desktop owner can regenerate the pairing PIN.' }));
+      return;
+    }
     activeSasPin = generateRandomPin();
     pendingPairRequests.clear();
     console.log(`[Security] Regenerated active SAS Pairing PIN: ${activeSasPin}`);
@@ -5949,6 +6622,16 @@ const serverHandler = (req, res, options = {}) => {
   }
 
   if (url.pathname === '/api/devices/pending-pin' && req.method === 'GET') {
+    if (!isRequestAuthorized(req)) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner || !owner.isLoopback) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'OWNER_ONLY', error: 'Only the desktop owner can read the pairing PIN.' }));
+      return;
+    }
     res.writeHead(200, {
       'Content-Type': 'application/json',
       'Access-Control-Allow-Origin': '*',
@@ -5957,8 +6640,18 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 3c. Pending pair requests status query (checks if mobile entered PIN)
+  // 3c. Pending pair requests status query (Step 11: owner-only)
   if (url.pathname === '/api/devices/pending-pair' && req.method === 'GET') {
+    if (!isRequestAuthorized(req)) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner || !owner.isLoopback) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'OWNER_ONLY', error: 'Only the desktop owner can view pending pairing requests.' }));
+      return;
+    }
     const list = Array.from(pendingPairRequests.values()).map((p) => ({
       deviceId: p.deviceId,
       deviceName: p.deviceName,
@@ -5973,8 +6666,18 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 4. Manually select and pair device from desktop UI (Verifies PIN before approving)
+  // 4. Manually select and pair device from desktop UI (Step 11: owner-only)
   if (url.pathname === '/api/devices/pair-select' && req.method === 'POST') {
+    if (!isRequestAuthorized(req)) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner || !owner.isLoopback) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'OWNER_ONLY', error: 'Only the desktop owner can approve pairing requests.' }));
+      return;
+    }
     let bodyStr = '';
     req.on('data', (chunk) => (bodyStr += chunk));
     req.on('end', () => {
@@ -6150,8 +6853,18 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 5. Unpair active device from desktop
+  // 5. Unpair active device from desktop (Step 11: owner-only + immediate socket close)
   if (url.pathname === '/api/devices/unpair' && req.method === 'POST') {
+    if (!isRequestAuthorized(req)) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner || !owner.isLoopback) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'OWNER_ONLY', error: 'Only the desktop owner can unpair all devices.' }));
+      return;
+    }
     let bodyStr = '';
     req.on('data', (chunk) => (bodyStr += chunk));
     req.on('end', () => {
@@ -6164,24 +6877,7 @@ const serverHandler = (req, res, options = {}) => {
       saveTrustStore(trustedDevices);
       console.log('[Security] Desktop unpaired and cleared trust store.');
 
-      // De-authorize and notify all remote client sockets
-      for (const client of activeClients) {
-        if (!client.isLocalDesktop) {
-          deauthorizeSocket(client);
-          sendWsPacket(client, {
-            magic: 'SK',
-            version: 1,
-            packetId: Date.now(),
-            timestamp: Date.now(),
-            packetType: 'DEVICE_UNPAIRED',
-            payload: {
-              success: true,
-              deviceId: targetDevId || client.deviceId,
-              reason: 'Disconnected and forgotten by desktop',
-            },
-          });
-        }
-      }
+      revokeAllDeviceSockets({ deviceId: targetDevId, reason: 'Disconnected and forgotten by desktop' }, 4001, 'DEVICE_UNPAIRED');
 
       const unlinkedDiscovered = getDiscoveredUnpairedDevices();
       broadcastPacket({
@@ -6198,6 +6894,7 @@ const serverHandler = (req, res, options = {}) => {
           requiresPairing: true,
           discoveredDevice: unlinkedDiscovered[0] || null,
           discoveredDevices: unlinkedDiscovered,
+          remoteFeatures: getPublicRemoteFeaturesSummary(),
         },
       });
 
@@ -6210,10 +6907,15 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 6. Native AI Token Stats endpoint (Protected: requires pairing)
+  // 6. Native AI Token Stats endpoint (Step 11: telemetry.read scope)
   if (url.pathname === '/api/tokens' && req.method === 'GET') {
     if (!isRequestAuthorized(req)) {
-      rejectUnauthorized(res);
+      rejectUnauthorized(res, req);
+      return;
+    }
+    if (!isRemoteScopeAllowed(resolveHttpAuthorizedOwner(req), 'telemetry.read')) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'SCOPE_DENIED', error: "Missing required scope 'telemetry.read'." }));
       return;
     }
     const stats = scanNativeTokenUsage();
@@ -6225,10 +6927,15 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 7. Live CLI Agent Activity endpoint (Protected: requires pairing)
+  // 7. Live CLI Agent Activity endpoint (Step 11: agent.read scope)
   if (url.pathname === '/api/agent-activity' && req.method === 'GET') {
     if (!isRequestAuthorized(req)) {
-      rejectUnauthorized(res);
+      rejectUnauthorized(res, req);
+      return;
+    }
+    if (!isRemoteScopeAllowed(resolveHttpAuthorizedOwner(req), 'agent.read')) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'SCOPE_DENIED', error: "Missing required scope 'agent.read'." }));
       return;
     }
     const activity = checkActiveAgentActivity();
@@ -6240,10 +6947,15 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 7b. Live Multi-Session Agent Registry endpoint (Protected: requires pairing)
+  // 7b. Live Multi-Session Agent Registry endpoint (Step 11: agent.read scope)
   if (url.pathname === '/api/agent-sessions' && req.method === 'GET') {
     if (!isRequestAuthorized(req)) {
-      rejectUnauthorized(res);
+      rejectUnauthorized(res, req);
+      return;
+    }
+    if (!isRemoteScopeAllowed(resolveHttpAuthorizedOwner(req), 'agent.read')) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'SCOPE_DENIED', error: "Missing required scope 'agent.read'." }));
       return;
     }
     const activity = checkActiveAgentActivity();
@@ -6260,23 +6972,25 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 8. Simulate / Test CLI Agent Activity endpoint
+  // 8. Simulate / Test CLI Agent Activity endpoint (Step 11: owner-only)
   if (url.pathname === '/api/agent-activity/simulate' && req.method === 'POST') {
-    let bodyStr = '';
-    req.on('data', (chunk) => (bodyStr += chunk));
-    req.on('end', () => {
-      try {
-        const body = JSON.parse(bodyStr || '{}');
-        simulateAgent(body.agent, body.detail, body.durationMs);
-        res.writeHead(200, {
-          'Content-Type': 'application/json',
-          'Access-Control-Allow-Origin': '*',
-        });
-        res.end(JSON.stringify({ success: true, activity: checkActiveAgentActivity() }));
-      } catch (e) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: e.message }));
-      }
+    if (!isRequestAuthorized(req)) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner || !owner.isLoopback) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'OWNER_ONLY', error: 'Only the desktop owner can simulate agent activity.' }));
+      return;
+    }
+    readJsonBody(req, res, 32 * 1024, (body) => {
+      simulateAgent(body.agent, body.detail, body.durationMs);
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Access-Control-Allow-Origin': '*',
+      });
+      res.end(JSON.stringify({ success: true, activity: checkActiveAgentActivity() }));
     });
     return;
   }
@@ -6482,99 +7196,117 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // Revoke All Sessions endpoint (Manual "Revoke All Sessions" in Settings)
+  // Revoke All Sessions endpoint (Step 11: owner-only + one-use confirmation + immediate socket close)
   if ((url.pathname === '/api/auth/revoke-all' || url.pathname === '/api/devices/revoke-all') && req.method === 'POST') {
     if (!isRequestAuthorized(req)) {
       rejectUnauthorized(res, req);
       return;
     }
-
-    const count = tokenManager.revokeAllSessions();
-    clearAllReplayState();
-    for (const client of activeClients) {
-      if (!client.isLocalDesktop) {
-        deauthorizeSocket(client);
-        sendWsPacket(client, {
-          magic: 'SK',
-          version: 1,
-          packetId: Date.now(),
-          timestamp: Date.now(),
-          packetType: 'DEVICE_UNPAIRED',
-          payload: { reason: 'All active sessions have been revoked by administrator' },
-        });
-      }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner || !owner.isLoopback) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'OWNER_ONLY', error: 'Only the desktop owner can revoke all sessions.' }));
+      return;
     }
 
-    pairedDevice = null;
-    activeSasPin = generateRandomPin();
-    pendingPairRequests.clear();
+    readJsonBody(req, res, 32 * 1024, (data) => {
+      const confirmId = data.confirmationId || req.headers['x-soko-confirmation'];
+      const confirmResult = confirmationManager.consume({
+        confirmationId: confirmId,
+        action: 'auth.revoke_all',
+        principalKey: 'owner',
+        target: '*',
+      });
+      if (!confirmResult.ok) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: false,
+          code: confirmResult.code,
+          error: 'Valid one-use desktop confirmation required to revoke all sessions.',
+        }));
+        return;
+      }
 
-    broadcastPacket({
-      magic: 'SK',
-      version: 1,
-      packetId: Date.now(),
-      timestamp: Date.now(),
-      packetType: 'PIN_UPDATED',
-      payload: { pin: activeSasPin },
+      const count = tokenManager.revokeAllSessions();
+      clearAllReplayState();
+      revokeAllDeviceSockets({ reason: 'All active sessions have been revoked by administrator' }, 4001, 'ALL_SESSIONS_REVOKED');
+
+      pairedDevice = null;
+      activeSasPin = generateRandomPin();
+      pendingPairRequests.clear();
+
+      broadcastPacket({
+        magic: 'SK',
+        version: 1,
+        packetId: Date.now(),
+        timestamp: Date.now(),
+        packetType: 'PIN_UPDATED',
+        payload: { pin: activeSasPin },
+      });
+
+      broadcastPacket({
+        magic: 'SK',
+        version: 1,
+        packetId: Date.now(),
+        timestamp: Date.now(),
+        packetType: 'BRIDGE_STATUS',
+        payload: {
+          status: 'online',
+          service: 'Soko Connection Bridge',
+          version: appVersion,
+          pairedDevice: null,
+          requiresPairing: true,
+          certFingerprint: tlsEngine.getFingerprint(),
+          tlsEnabled: true,
+          remoteFeatures: getPublicRemoteFeaturesSummary(),
+        },
+      });
+
+      console.log(`[Security] Revoked all paired sessions (${count} total) via HTTP request. PIN refreshed.`);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, revokedCount: count }));
     });
-
-    broadcastPacket({
-      magic: 'SK',
-      version: 1,
-      packetId: Date.now(),
-      timestamp: Date.now(),
-      packetType: 'BRIDGE_STATUS',
-      payload: {
-        status: 'online',
-        service: 'Soko Connection Bridge',
-        version: appVersion,
-        pairedDevice: null,
-        requiresPairing: true,
-        certFingerprint: tlsEngine.getFingerprint(),
-        tlsEnabled: true,
-      },
-    });
-
-    console.log(`[Security] Revoked all paired sessions (${count} total) via HTTP request. PIN refreshed.`);
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ success: true, revokedCount: count }));
     return;
   }
 
-  // Unpair device endpoint
+  // Unpair device endpoint (Step 11: owner or self-only + immediate socket close)
   if (url.pathname === '/api/unpair' && req.method === 'POST') {
+    if (!isRequestAuthorized(req)) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner) {
+      rejectUnauthorized(res, req);
+      return;
+    }
     let body = '';
     req.on('data', (chunk) => (body += chunk));
     req.on('end', () => {
       try {
         const data = body ? JSON.parse(body) : {};
-        const deviceId = data.deviceId;
+        const requestedDeviceId = data.deviceId || null;
+        if (!owner.isLoopback && requestedDeviceId && requestedDeviceId !== owner.deviceId) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, code: 'FORBIDDEN', error: 'Devices can only unpair themselves.' }));
+          return;
+        }
+        const deviceId = owner.isLoopback ? requestedDeviceId : owner.deviceId;
+        const aliasIds = deviceId ? getDeviceAliasIds(deviceId) : new Set();
+
         if (deviceId && trustedDevices.has(deviceId)) {
           deleteTrustedDeviceAndAliases(deviceId);
           saveTrustStore(trustedDevices);
           console.log(`[Security] Device unpaired via HTTP: ${deviceId}`);
         }
-        if (pairedDevice && (pairedDevice.id === deviceId || !deviceId)) {
+        if (pairedDevice && (!deviceId || aliasIds.has(pairedDevice.id))) {
           pairedDevice = null;
         }
 
-        // De-authorize and notify all remote client sockets
-        for (const client of activeClients) {
-          if (!client.isLocalDesktop && (!deviceId || client.deviceId === deviceId)) {
-            deauthorizeSocket(client);
-            sendWsPacket(client, {
-              magic: 'SK',
-              version: 1,
-              packetId: Date.now(),
-              timestamp: Date.now(),
-              packetType: 'DEVICE_UNPAIRED',
-              payload: {
-                success: true,
-                deviceId,
-                reason: 'Device unpaired via HTTP request',
-              },
-            });
-          }
+        if (owner.isLoopback && !deviceId) {
+          revokeAllDeviceSockets({ reason: 'Device unpaired via HTTP request' }, 4001, 'DEVICE_UNPAIRED');
+        } else {
+          revokeDeviceSockets(aliasIds, { reason: 'Device unpaired via HTTP request' }, 4001, 'DEVICE_UNPAIRED');
         }
 
         const remainingDiscovered = getDiscoveredUnpairedDevices();
@@ -6589,11 +7321,12 @@ const serverHandler = (req, res, options = {}) => {
             service: 'Soko Connection Bridge',
             version: appVersion,
             pairedDevice: pairedDevice && pairedDevice.isAuthorized ? pairedDevice : null,
-            requiresPairing: true,
+            requiresPairing: !pairedDevice || !pairedDevice.isAuthorized,
             discoveredDevice: remainingDiscovered[0] || null,
             discoveredDevices: remainingDiscovered,
             certFingerprint: tlsEngine.getFingerprint(),
             tlsEnabled: true,
+            remoteFeatures: getPublicRemoteFeaturesSummary(),
           },
         });
 
@@ -6653,36 +7386,59 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 4. Trigger remote CLI command from phone or desktop (Strict Whitelist & Auth Protected)
+  // 4. Trigger remote CLI command from phone or desktop (Step 11: toggle + cli.read scope + no arbitrary args)
   if (url.pathname === '/api/cli' && req.method === 'POST') {
     if (!isRequestAuthorized(req)) {
-      rejectUnauthorized(res);
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    if (!owner.isLoopback && !remoteFeatures.remoteCliEnabled) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'FEATURE_DISABLED', error: 'Remote CLI is disabled in desktop security settings.' }));
+      return;
+    }
+    if (!isRemoteScopeAllowed(owner, 'cli.read')) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'SCOPE_DENIED', error: "Missing required scope 'cli.read'." }));
       return;
     }
 
-    let body = '';
-    req.on('data', (chunk) => (body += chunk));
-    req.on('end', () => {
-      try {
-        const data = JSON.parse(body);
-        const command = data.command || 'status';
-
-        executeWhitelistedCli(command, (statusCode, result) => {
-          res.writeHead(statusCode, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(result));
-        });
-      } catch (err) {
+    readJsonBody(req, res, 32 * 1024, (data) => {
+      if (
+        Object.prototype.hasOwnProperty.call(data, 'args') ||
+        Object.prototype.hasOwnProperty.call(data, 'argv') ||
+        Object.prototype.hasOwnProperty.call(data, 'flags') ||
+        Object.prototype.hasOwnProperty.call(data, 'params')
+      ) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: err.message }));
+        res.end(JSON.stringify({ success: false, code: 'CLI_ARGS_REJECTED', error: 'Arbitrary CLI arguments are not permitted.' }));
+        return;
       }
+      const command = data.command || 'status';
+
+      executeWhitelistedCli(command, (statusCode, result) => {
+        res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+      });
     });
     return;
   }
 
-  // 4b. Discover active agent sessions (supports both GET and mobile POST)
+  // 4b. Discover active agent sessions (Step 11: remote requires agent.read scope)
   if (url.pathname === '/api/agent/sessions' && (req.method === 'GET' || req.method === 'POST')) {
     if (!isRequestAuthorized(req)) {
       rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!isRemoteScopeAllowed(owner, 'agent.read')) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'SCOPE_DENIED', error: "Missing required scope 'agent.read'." }));
       return;
     }
     const sessions = agentSessionManager ? agentSessionManager.discoverSessions() : [];
@@ -6691,10 +7447,16 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 4c. Fetch agent transcript turns (supports both GET and mobile POST)
+  // 4c. Fetch agent transcript turns (Step 11: remote requires agent.read scope)
   if (url.pathname === '/api/agent/transcript' && (req.method === 'GET' || req.method === 'POST')) {
     if (!isRequestAuthorized(req)) {
       rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!isRemoteScopeAllowed(owner, 'agent.read')) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'SCOPE_DENIED', error: "Missing required scope 'agent.read'." }));
       return;
     }
 
@@ -6727,39 +7489,66 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 4d. Dispatch user prompt turn to agent
+  // 4d. Dispatch user prompt turn to agent (Step 11: toggle + agent.prompt scope + approved workspaces + destructive confirmation)
   if (url.pathname === '/api/agent/prompt' && req.method === 'POST') {
     if (!isRequestAuthorized(req)) {
       rejectUnauthorized(res, req);
       return;
     }
-    let body = '';
-    req.on('data', (chunk) => (body += chunk));
-    req.on('end', () => {
-      try {
-        const data = JSON.parse(body);
-        const sessionId = data.sessionId || currentAgentActivity.sessionId;
-        const prompt = data.prompt;
-        if (!agentSessionManager || !sessionId || !prompt) {
-          res.writeHead(400, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-          res.end(JSON.stringify({ success: false, error: 'Session ID and prompt are required.' }));
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    if (!owner.isLoopback && !remoteFeatures.remoteAgentDispatchEnabled) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'FEATURE_DISABLED', error: 'Remote agent dispatch is disabled in desktop security settings.' }));
+      return;
+    }
+    if (!isRemoteScopeAllowed(owner, 'agent.prompt')) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'SCOPE_DENIED', error: "Missing required scope 'agent.prompt'." }));
+      return;
+    }
+    readJsonBody(req, res, 64 * 1024, (data) => {
+      const sessionId = data.sessionId || currentAgentActivity.sessionId;
+      const prompt = data.prompt;
+      if (!agentSessionManager || !sessionId || !prompt || typeof prompt !== 'string') {
+        res.writeHead(400, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+        res.end(JSON.stringify({ success: false, error: 'Session ID and prompt are required.' }));
+        return;
+      }
+      if (!owner.isLoopback && isDestructivePrompt(prompt)) {
+        const confirmId = data.confirmationId || req.headers['x-soko-confirmation'];
+        const confirmResult = confirmationManager.consume({
+          confirmationId: confirmId,
+          action: 'agent.destructive_prompt',
+          principalKey: owner.deviceKey,
+          target: JSON.stringify({ sessionId, promptSha256: sha256Hex(prompt) }),
+        });
+        if (!confirmResult.ok) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            success: false,
+            code: confirmResult.code,
+            error: 'Destructive remote prompt requires a valid one-use desktop confirmation.',
+          }));
           return;
         }
-
-        agentSessionManager.dispatchPrompt(sessionId, prompt)
-          .then((result) => {
-            res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-            res.end(JSON.stringify(result));
-            broadcastAgentActivity();
-          })
-          .catch((err) => {
-            res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-            res.end(JSON.stringify({ success: false, error: err.message }));
-          });
-      } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-        res.end(JSON.stringify({ error: err.message }));
       }
+
+      const dispatchOpts = owner.isLoopback ? {} : { approvedWorkspaces: remoteFeatures.approvedWorkspaces };
+      agentSessionManager.dispatchPrompt(sessionId, prompt, dispatchOpts)
+        .then((result) => {
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+          res.end(JSON.stringify(result));
+          broadcastAgentActivity();
+        })
+        .catch((err) => {
+          const code = err.code === 'WORKSPACE_NOT_APPROVED' ? 403 : 500;
+          res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+          res.end(JSON.stringify({ success: false, ...(err.code ? { code: err.code } : {}), error: err.message }));
+        });
     });
     return;
   }
@@ -7304,10 +8093,16 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 10. Open file or transfers folder on desktop host system (Protected)
+  // 10. Open file or transfers folder on desktop host system (Step 11: owner-only)
   if (url.pathname === '/api/transfers/open' && req.method === 'POST') {
     if (!isRequestAuthorized(req)) {
-      rejectUnauthorized(res);
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner || !owner.isLoopback) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'OWNER_ONLY', error: 'Only the desktop owner can launch host files or folders.' }));
       return;
     }
     let body = '';

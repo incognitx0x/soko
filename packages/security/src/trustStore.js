@@ -16,6 +16,33 @@ const os = require('os');
 const crypto = require('crypto');
 const { ensureConfigDir, getSecurityPaths, DEFAULT_TOKEN_TTL_MS } = require('./config');
 
+const DEFAULT_DEVICE_SCOPES = Object.freeze(['device.read', 'telemetry.read']);
+const ALLOWED_REMOTE_SCOPES = new Set([
+  'device.read',
+  'telemetry.read',
+  'agent.read',
+  'agent.prompt',
+  'cli.read',
+  'files.write',
+  'files.read',
+  'files.manage',
+  'audio.read',
+  'audio.control',
+  'notify.write',
+  'auth.refresh',
+]);
+
+function normalizeScopes(rawScopes) {
+  if (!Array.isArray(rawScopes)) return [...DEFAULT_DEVICE_SCOPES];
+  const out = [];
+  for (const s of rawScopes) {
+    if (typeof s === 'string' && ALLOWED_REMOTE_SCOPES.has(s) && !out.includes(s)) {
+      out.push(s);
+    }
+  }
+  return out;
+}
+
 class TrustStore {
   /**
    * @param {Object} options
@@ -93,6 +120,7 @@ class TrustStore {
       refreshToken,
       sessionKey,
       replayEpoch: Number.isSafeInteger(record.replayEpoch) && record.replayEpoch > 0 ? record.replayEpoch : 1,
+      scopes: normalizeScopes(record.scopes),
       createdAt,
       pairedAt,
       expiresAt,
@@ -209,6 +237,38 @@ class TrustStore {
       }
     }
     return null;
+  }
+
+  getScopes(deviceId) {
+    const rec = this.store.get(deviceId);
+    if (!rec) return [];
+    return [...normalizeScopes(rec.scopes)];
+  }
+
+  hasScope(deviceId, scope) {
+    if (!deviceId || typeof scope !== 'string') return false;
+    const rec = this.store.get(deviceId);
+    if (!rec) return false;
+    return normalizeScopes(rec.scopes).includes(scope);
+  }
+
+  /**
+   * Updates scopes for deviceId AND any alias records sharing the same sessionKey.
+   */
+  setScopes(deviceId, scopes) {
+    const target = this.store.get(deviceId);
+    if (!target) return null;
+    const normalized = normalizeScopes(scopes);
+    target.scopes = normalized;
+    if (target.sessionKey) {
+      for (const rec of this.store.values()) {
+        if (rec && rec.sessionKey === target.sessionKey) {
+          rec.scopes = [...normalized];
+        }
+      }
+    }
+    this.save();
+    return [...normalized];
   }
 
   getAll() {

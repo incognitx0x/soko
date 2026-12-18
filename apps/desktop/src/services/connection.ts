@@ -165,22 +165,80 @@ class ConnectionManager {
     return this.certFingerprint;
   }
 
-  public async revokeAllSessions(): Promise<{ success: boolean; revokedCount?: number }> {
+  public async getRemoteFeatures(): Promise<{
+    success: boolean;
+    remoteCliEnabled: boolean;
+    remoteAgentDispatchEnabled: boolean;
+    approvedWorkspaces: string[];
+  } | null> {
     const httpUrl = this.bridgeUrl.replace(/^ws/, 'http');
+    try {
+      const res = await fetch(`${httpUrl}/api/security/remote-features`);
+      if (res.ok) return await res.json();
+    } catch (e) {
+      console.warn('[ConnectionManager] Failed to load remote feature settings:', e);
+    }
+    return null;
+  }
+
+  public async setRemoteFeatures(update: {
+    remoteCliEnabled?: boolean;
+    remoteAgentDispatchEnabled?: boolean;
+    approvedWorkspaces?: string[];
+  }): Promise<{ success: boolean; error?: string }> {
+    const httpUrl = this.bridgeUrl.replace(/^ws/, 'http');
+    try {
+      const res = await fetch(`${httpUrl}/api/security/remote-features`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(update),
+      });
+      let data: { error?: string } | null = null;
+      try { data = await res.json(); } catch {}
+      if (res.ok) return { success: true };
+      return { success: false, error: data?.error || `HTTP ${res.status}` };
+    } catch (e) {
+      return { success: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
+  public async revokeAllSessions(): Promise<{ success: boolean; revokedCount?: number; error?: string }> {
+    const httpUrl = this.bridgeUrl.replace(/^ws/, 'http');
+    let confirmationId: string | undefined;
+    try {
+      const confRes = await fetch(`${httpUrl}/api/security/confirmations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'auth.revoke_all' }),
+      });
+      if (confRes.ok) {
+        const confData = await confRes.json();
+        confirmationId = confData?.confirmationId;
+      }
+    } catch (e) {
+      console.warn('[ConnectionManager] Failed to obtain revoke-all confirmation:', e);
+    }
+    if (!confirmationId) {
+      return { success: false, error: 'Failed to obtain desktop confirmation for revoking sessions.' };
+    }
+
     try {
       const res = await fetch(`${httpUrl}/api/auth/revoke-all`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
+        body: JSON.stringify({ confirmationId }),
       });
+      let data: { revokedCount?: number; error?: string } | null = null;
+      try { data = await res.json(); } catch {}
       if (res.ok) {
-        const data = await res.json();
         this.activeDevice = null;
         this.status = 'disconnected';
         this.notifyStatus();
-        return { success: true, revokedCount: data.revokedCount };
+        return { success: true, revokedCount: data?.revokedCount };
       }
+      return { success: false, error: data?.error || `HTTP ${res.status}` };
     } catch (e) {
       console.warn('[ConnectionManager] Failed to revoke all sessions via HTTP:', e);
     }
@@ -193,7 +251,7 @@ class ConnectionManager {
           packetId: Date.now(),
           timestamp: Date.now(),
           packetType: 'REVOKE_ALL_SESSIONS',
-          payload: {},
+          payload: { confirmationId },
         })
       );
       this.activeDevice = null;

@@ -513,7 +513,7 @@ async function runSecurityTests() {
     const immediateTokenStats = await wsClient.readPacketType('TOKEN_STATS_UPDATE');
     assert(immediateTokenStats && immediateTokenStats.packetType === 'TOKEN_STATS_UPDATE', 'Paired WebSocket immediately receives TOKEN_STATS_UPDATE with zero SECURITY_ALERT');
 
-    // 4g. WebSocket client immediately sends FETCH_AGENT_ACTIVITY without getting SECURITY_ALERT
+    // 4g. Default-scoped paired WebSocket is denied FETCH_AGENT_ACTIVITY until owner grants agent.read
     wsClient.sendPacket({
       magic: 'SK',
       version: 1,
@@ -522,8 +522,25 @@ async function runSecurityTests() {
       packetType: 'FETCH_AGENT_ACTIVITY',
       payload: {},
     });
+    const deniedActivity = await wsClient.readPacketType('SECURITY_ALERT');
+    assert(deniedActivity && deniedActivity.payload?.code === 'SCOPE_DENIED', 'Default-scoped WebSocket denied FETCH_AGENT_ACTIVITY with SCOPE_DENIED');
+
+    const resGrantAgent = await request('POST', '/api/devices/scopes', {
+      deviceId: testDeviceId,
+      scopes: ['device.read', 'telemetry.read', 'agent.read'],
+    });
+    assert(resGrantAgent.status === 200, 'Owner grants agent.read scope via POST /api/devices/scopes');
+
+    wsClient.sendPacket({
+      magic: 'SK',
+      version: 1,
+      packetId: 107,
+      timestamp: Date.now(),
+      packetType: 'FETCH_AGENT_ACTIVITY',
+      payload: {},
+    });
     const immediateActivity = await wsClient.readPacketType('AGENT_ACTIVITY_STATUS');
-    assert(immediateActivity && immediateActivity.packetType === 'AGENT_ACTIVITY_STATUS', 'Paired WebSocket immediately receives AGENT_ACTIVITY_STATUS with zero SECURITY_ALERT');
+    assert(immediateActivity && immediateActivity.packetType === 'AGENT_ACTIVITY_STATUS', 'Scoped WebSocket receives AGENT_ACTIVITY_STATUS after agent.read grant');
 
     // ============================================================================
     // SUITE 5: SELF-HEALING TOKEN BEARER AUTHORIZATION & RECONNECT ROBUSTNESS
@@ -747,12 +764,20 @@ async function runSecurityTests() {
     });
     assert(resNewTokenTest.status === 200, 'New rotated Bearer token accepted with HTTP 200 OK');
 
-    // 10d. Revoke All Sessions
-    const resRevokeAll = await request('POST', '/api/auth/revoke-all', {}, {
+    // 10d. Revoke All Sessions is owner-only and requires a one-use desktop confirmation
+    const resRemoteRevokeAll = await request('POST', '/api/auth/revoke-all', {}, {
       'x-simulate-remote-ip': '192.168.31.155',
       authorization: `Bearer ${newRotatedToken}`,
     });
-    assert(resRevokeAll.status === 200, 'POST /api/auth/revoke-all returns HTTP 200');
+    assert(resRemoteRevokeAll.status === 403, 'Remote POST /api/auth/revoke-all is denied with HTTP 403 (owner-only)');
+
+    const resConfirm = await request('POST', '/api/security/confirmations', { action: 'auth.revoke_all' });
+    assert(resConfirm.status === 201 && resConfirm.data?.confirmationId, 'Owner obtains one-use confirmation for revoke-all');
+
+    const resRevokeAll = await request('POST', '/api/auth/revoke-all', {
+      confirmationId: resConfirm.data.confirmationId,
+    });
+    assert(resRevokeAll.status === 200, 'Owner POST /api/auth/revoke-all with confirmation returns HTTP 200');
     assert(resRevokeAll.data?.success === true, 'Revoke all sessions reports success: true');
     assert(resRevokeAll.data?.revokedCount >= 1, 'Revocation count reports cleared sessions');
 
