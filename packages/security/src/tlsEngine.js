@@ -131,9 +131,36 @@ class TlsEngine {
    * @param {import('net').Socket} rawSocket
    * @param {import('http').Server} httpServer
    * @param {import('https').Server} httpsServer
+   * @param {Object} [options]
+   * @param {number} [options.firstByteTimeoutMs=5000]
    */
-  multiplexSocket(rawSocket, httpServer, httpsServer) {
-    rawSocket.once('data', (chunk) => {
+  multiplexSocket(rawSocket, httpServer, httpsServer, options = {}) {
+    if (!rawSocket || rawSocket.destroyed) return;
+    const timeoutMs = Number.isInteger(options.firstByteTimeoutMs) && options.firstByteTimeoutMs > 0
+      ? options.firstByteTimeoutMs
+      : 5000;
+    let settled = false;
+
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rawSocket.removeListener('data', onFirstByte);
+      rawSocket.removeListener('error', onEarlyError);
+      rawSocket.removeListener('close', cleanup);
+    };
+
+    const onEarlyError = () => {
+      cleanup();
+      if (!rawSocket.destroyed) rawSocket.destroy();
+    };
+
+    const onFirstByte = (chunk) => {
+      cleanup();
+      if (rawSocket.destroyed || !chunk || chunk.length === 0) {
+        if (!rawSocket.destroyed) rawSocket.destroy();
+        return;
+      }
       rawSocket.pause();
       rawSocket.unshift(chunk);
       // Byte 0x16 (22 decimal) is the TLS Record Type for Handshake (ClientHello)
@@ -147,7 +174,18 @@ class TlsEngine {
           rawSocket.resume();
         }
       });
-    });
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      cleanup();
+      if (!rawSocket.destroyed) rawSocket.destroy();
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    rawSocket.once('data', onFirstByte);
+    rawSocket.once('error', onEarlyError);
+    rawSocket.once('close', cleanup);
   }
 }
 

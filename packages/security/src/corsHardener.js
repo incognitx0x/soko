@@ -61,6 +61,213 @@ class CorsHardener {
   }
 
   /**
+   * Parses and strictly validates a single Host header value against the allowed
+   * hostnames and actual bound listener port (RFC 9110 / DNS-rebinding defense).
+   * @param {string} hostHeader
+   * @param {number} boundPort
+   * @param {Object} [options]
+   * @param {'http'|'https'} [options.scheme='http']
+   * @param {boolean} [options.loopbackOnly=true]
+   * @param {string[]} [options.allowedHosts]
+   * @returns {boolean}
+   */
+  isStrictHostAllowed(hostHeader, boundPort, options = {}) {
+    if (typeof hostHeader !== 'string' || hostHeader.length === 0) return false;
+    if (/[\s\x00-\x1f\x7f@/?#\\]/.test(hostHeader)) return false;
+
+    const portNum = Number(boundPort);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return false;
+
+    const scheme = options.scheme === 'https' ? 'https' : 'http';
+    const defaultPort = scheme === 'https' ? 443 : 80;
+    const lower = hostHeader.toLowerCase();
+
+    let hostname;
+    let effectivePort;
+
+    if (lower.startsWith('[')) {
+      const closeIdx = lower.indexOf(']');
+      if (closeIdx === -1) return false;
+      hostname = lower.slice(0, closeIdx + 1);
+      const rest = lower.slice(closeIdx + 1);
+      if (rest.length === 0) {
+        effectivePort = defaultPort;
+      } else if (rest.startsWith(':')) {
+        const portStr = rest.slice(1);
+        if (!/^[1-9][0-9]{0,4}$/.test(portStr)) return false;
+        effectivePort = Number(portStr);
+      } else {
+        return false;
+      }
+    } else {
+      const firstColon = lower.indexOf(':');
+      if (firstColon === -1) {
+        hostname = lower;
+        effectivePort = defaultPort;
+      } else {
+        if (lower.indexOf(':', firstColon + 1) !== -1) return false;
+        hostname = lower.slice(0, firstColon);
+        const portStr = lower.slice(firstColon + 1);
+        if (!/^[1-9][0-9]{0,4}$/.test(portStr)) return false;
+        effectivePort = Number(portStr);
+      }
+    }
+
+    if (!hostname || effectivePort < 1 || effectivePort > 65535 || effectivePort !== portNum) {
+      return false;
+    }
+
+    const allowedHosts = new Set(['127.0.0.1', 'localhost', '[::1]']);
+    if (Array.isArray(options.allowedHosts)) {
+      for (const h of options.allowedHosts) {
+        if (typeof h === 'string' && h.trim()) {
+          const norm = h.trim().toLowerCase();
+          allowedHosts.add(norm.includes(':') && !norm.startsWith('[') ? `[${norm}]` : norm);
+        }
+      }
+    } else if (options.loopbackOnly === false) {
+      for (const ip of this.getLocalIps()) {
+        if (typeof ip === 'string' && ip.trim()) {
+          const norm = ip.trim().toLowerCase();
+          allowedHosts.add(norm.includes(':') && !norm.startsWith('[') ? `[${norm}]` : norm);
+        }
+      }
+    }
+
+    return allowedHosts.has(hostname);
+  }
+
+  /**
+   * Strictly validates an Origin header for WebSocket upgrades.
+   * Absent Origin is permitted for native/CLI clients (absence grants no authority).
+   * Present Origin must canonically match the bridge scheme, allowed host, and bound port.
+   * @param {string | undefined} origin
+   * @param {Object} options
+   * @param {'http'|'https'} [options.scheme='http']
+   * @param {number} options.boundPort
+   * @param {boolean} [options.loopbackOnly=true]
+   * @param {string[]} [options.allowedHosts]
+   * @param {boolean} [options.allowDevOrigins=false]
+   * @param {boolean} [options.allowElectronFileOrigin=false]
+   * @returns {boolean}
+   */
+  isStrictOriginAllowed(origin, options = {}) {
+    if (origin === undefined) return true;
+    if (typeof origin !== 'string' || origin.length === 0) return false;
+    if (/[\s\x00-\x1f\x7f]/.test(origin)) return false;
+
+    const scheme = options.scheme === 'https' ? 'https' : 'http';
+    const loopbackOnly = options.loopbackOnly !== false;
+    const portNum = Number(options.boundPort);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return false;
+
+    // Temporary desktop-only compatibility: packaged Electron loads renderer via file://
+    // and connects over loopback TLS (wss://). Removed in Step 14 once Electron leaves file://.
+    if (
+      (origin === 'file://' || origin === 'null') &&
+      scheme === 'https' &&
+      loopbackOnly &&
+      options.allowElectronFileOrigin === true
+    ) {
+      return true;
+    }
+
+    if (origin === 'null' || origin.startsWith('file://')) return false;
+
+    let url;
+    try {
+      url = new URL(origin);
+    } catch {
+      return false;
+    }
+
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+    // Require exact canonical origin (blocks paths, trailing slashes, credentials, whitespace, casing tricks)
+    if (url.origin !== origin) return false;
+
+    // Opt-in local Vite dev origin for loopback plaintext development only
+    if (
+      options.allowDevOrigins === true &&
+      loopbackOnly &&
+      scheme === 'http' &&
+      (origin === 'http://localhost:5173' || origin === 'http://127.0.0.1:5173')
+    ) {
+      return true;
+    }
+
+    const expectedProtocol = scheme === 'https' ? 'https:' : 'http:';
+    if (url.protocol !== expectedProtocol) return false;
+
+    const rawHost = url.hostname.toLowerCase();
+    const hostname = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
+    const effectivePort = url.port ? Number(url.port) : (scheme === 'https' ? 443 : 80);
+    if (effectivePort !== portNum) return false;
+
+    const allowedHosts = new Set(['127.0.0.1', 'localhost', '[::1]']);
+    if (Array.isArray(options.allowedHosts)) {
+      for (const h of options.allowedHosts) {
+        if (typeof h === 'string' && h.trim()) {
+          const norm = h.trim().toLowerCase();
+          allowedHosts.add(norm.includes(':') && !norm.startsWith('[') ? `[${norm}]` : norm);
+        }
+      }
+    } else if (!loopbackOnly) {
+      for (const ip of this.getLocalIps()) {
+        if (typeof ip === 'string' && ip.trim()) {
+          const norm = ip.trim().toLowerCase();
+          allowedHosts.add(norm.includes(':') && !norm.startsWith('[') ? `[${norm}]` : norm);
+        }
+      }
+    }
+
+    return allowedHosts.has(hostname);
+  }
+
+  /**
+   * Validates WebSocket upgrade Host and Origin headers, including duplicate-header
+   * detection via rawHeaders to defeat HTTP request-smuggling bypasses.
+   * @param {import('http').IncomingMessage} req
+   * @param {Object} options
+   * @returns {{ allowed: boolean, status?: number, reason?: string }}
+   */
+  validateUpgradeRequest(req, options = {}) {
+    let hostValues = [];
+    let originValues = [];
+
+    if (req && Array.isArray(req.rawHeaders)) {
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        const name = String(req.rawHeaders[i] || '').toLowerCase();
+        const val = req.rawHeaders[i + 1];
+        if (name === 'host') hostValues.push(val);
+        else if (name === 'origin') originValues.push(val);
+      }
+    } else if (req && req.headers) {
+      if (req.headers.host !== undefined) hostValues = [req.headers.host];
+      if (req.headers.origin !== undefined) originValues = [req.headers.origin];
+    }
+
+    if (hostValues.length !== 1) {
+      return { allowed: false, status: 400, reason: 'Bad Request: Missing or duplicate Host header' };
+    }
+
+    const boundPort = options.boundPort ?? this.port;
+    if (!this.isStrictHostAllowed(hostValues[0], boundPort, options)) {
+      return { allowed: false, status: 400, reason: 'Bad Request: Invalid Host header' };
+    }
+
+    if (originValues.length > 1) {
+      return { allowed: false, status: 403, reason: 'Forbidden: Duplicate Origin header' };
+    }
+
+    const origin = originValues.length === 1 ? originValues[0] : undefined;
+    if (!this.isStrictOriginAllowed(origin, { ...options, boundPort })) {
+      return { allowed: false, status: 403, reason: 'Forbidden: Untrusted Origin header' };
+    }
+
+    return { allowed: true };
+  }
+
+  /**
    * Validates whether an incoming Origin header is permitted.
    * Allowed:
    * - No Origin (native desktop apps, Electron main, curl, mobile native webview, same-origin)

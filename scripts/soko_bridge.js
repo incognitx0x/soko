@@ -32,6 +32,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { spawn, exec, execSync, execFile } = require('child_process');
 const { parseCodexActivity, readCodexActivityTail } = require('./codex_activity');
+const { WebSocketServer } = require('ws');
 
 const WebSocketState = {
   CONNECTING: 0,
@@ -2867,7 +2868,7 @@ setInterval(() => {
 
       // Filter out dead or closed sockets
       for (const sock of Array.from(subscribers)) {
-        if (sock.readyState === 'closed' || sock.destroyed) {
+        if (!isSocketOpen(sock)) {
           subscribers.delete(sock);
         }
       }
@@ -2894,7 +2895,7 @@ setInterval(() => {
           },
         };
         for (const sock of subscribers) {
-          if (sock.readyState !== 'closed' && sock.isAuthorized) {
+          if (isSocketOpen(sock) && sock.isAuthorized) {
             sendWsPacket(sock, chunkPacket);
           }
         }
@@ -3511,24 +3512,71 @@ function startSimulatedTransfer(filename = 'soko-v1.0.0-release.apk') {
   }, 450);
 }
 
-// Encode WebSocket frame (RFC 6455)
-function encodeWsFrame(payload) {
-  const length = payload.length;
-  let header;
-  if (length <= 125) {
-    header = Buffer.from([0x81, length]);
-  } else if (length <= 65535) {
-    header = Buffer.alloc(4);
-    header[0] = 0x81;
-    header[1] = 126;
-    header.writeUInt16BE(length, 2);
-  } else {
-    header = Buffer.alloc(10);
-    header[0] = 0x81;
-    header[1] = 127;
-    header.writeBigUInt64BE(BigInt(length), 2);
+// WebSocket framing and upgrade policy (Step 07: ws@8.23.4 + TRANSPORT_THREAT_MODEL limits)
+const MAX_WS_PAYLOAD_BYTES = 256 * 1024;
+const MAX_WS_CLIENTS = 16;
+const MAX_PENDING_WS_UPGRADES = 8;
+const MAX_WS_PER_NON_LOOPBACK_IP = 4;
+const MAX_WS_PENDING_AUTO_PONGS = 16;
+const MAX_WS_BUFFERED_BYTES = 1024 * 1024;
+const WS_HANDSHAKE_TIMEOUT_MS = 5000;
+const WS_HEARTBEAT_INTERVAL_MS = 30000;
+const WS_IDLE_TIMEOUT_MS = 60000;
+
+let sharedWss = null;
+let wsHeartbeatTimer = null;
+let pendingWsUpgrades = 0;
+const pendingWsByIp = new Map();
+
+function isLoopbackIp(addr) {
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+function getNormalizedSocketIp(addr) {
+  const norm = normalizeIp(addr || '');
+  return norm || 'unknown';
+}
+
+function countActiveWsForIp(ip) {
+  let count = 0;
+  for (const client of activeClients) {
+    if (getNormalizedSocketIp(client.remoteAddress) === ip) count++;
   }
-  return Buffer.concat([header, payload]);
+  return count;
+}
+
+function writeUpgradeRejection(socket, statusCode, reason) {
+  const safeReason = statusCode === 400 ? 'Bad Request'
+    : statusCode === 403 ? 'Forbidden'
+    : statusCode === 429 ? 'Too Many Requests'
+    : statusCode === 503 ? 'Service Unavailable'
+    : 'Error';
+  const body = JSON.stringify({ error: reason, code: statusCode });
+  const response = [
+    `HTTP/1.1 ${statusCode} ${safeReason}`,
+    'Content-Type: application/json',
+    'Connection: close',
+    `Content-Length: ${Buffer.byteLength(body)}`,
+    '',
+    body,
+  ].join('\r\n');
+  try {
+    if (!socket.destroyed) {
+      const destroyTimer = setTimeout(() => {
+        if (!socket.destroyed) socket.destroy();
+      }, 1000);
+      if (typeof destroyTimer.unref === 'function') destroyTimer.unref();
+      socket.once('finish', () => {
+        clearTimeout(destroyTimer);
+        if (!socket.destroyed) socket.destroy();
+      });
+      socket.end(response);
+    }
+  } catch (_) {
+    try {
+      if (!socket.destroyed) socket.destroy();
+    } catch (_) {}
+  }
 }
 
 function isSocketOpen(socket) {
@@ -3540,31 +3588,59 @@ function isSocketOpen(socket) {
   );
 }
 
+function cleanupWsClient(ws, logDisconnect = false) {
+  if (!ws || ws._sokoCleaned) return;
+  ws._sokoCleaned = true;
+  removeStreamSubscriber(null, ws);
+  activeClients.delete(ws);
+  if (logDisconnect) {
+    console.log(`[Bridge WS] Client disconnected. Total active: ${activeClients.size}`);
+  }
+  const remainingAuthorized = Array.from(activeClients).some((c) => !c.isLocalDesktop && c.isAuthorized);
+  if (!remainingAuthorized) {
+    pairedDevice = null;
+  }
+  broadcastDiscoveredDevices();
+}
+
+function sendSerializedWsFrame(client, payloadStr) {
+  if (!isSocketOpen(client)) return false;
+  if (typeof client.bufferedAmount === 'number' && client.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
+    console.warn('[Bridge WS] Closing slow consumer exceeding bufferedAmount limit');
+    try {
+      if (typeof client.terminate === 'function') client.terminate();
+      else if (typeof client.destroy === 'function') client.destroy();
+    } catch (_) {}
+    cleanupWsClient(client, false);
+    return false;
+  }
+  try {
+    if (typeof client.send === 'function') {
+      client.send(payloadStr);
+      return true;
+    }
+    return false;
+  } catch (_) {
+    cleanupWsClient(client, false);
+    return false;
+  }
+}
+
 // Send WS packet to single socket
 function sendWsPacket(socket, packet) {
-  if (isSocketOpen(socket)) {
-    try {
-      const payloadBuffer = Buffer.from(JSON.stringify(packet), 'utf8');
-      socket.write(encodeWsFrame(payloadBuffer));
-    } catch (err) {
-      activeClients.delete(socket);
-    }
-  }
+  if (!isSocketOpen(socket)) return;
+  const payloadStr = JSON.stringify(packet);
+  sendSerializedWsFrame(socket, payloadStr);
 }
 
 // Broadcast packet to all clients (optionally excluding sender)
 function broadcastPacket(packet, senderSocket = null) {
-  const payloadBuffer = Buffer.from(JSON.stringify(packet), 'utf8');
-  const frame = encodeWsFrame(payloadBuffer);
+  const payloadStr = JSON.stringify(packet);
   const privateType = /^(AGENT_|TOKEN_STATS_|CLI_|FILE_|NOTIFICATION_POST$)/.test(packet.packetType || '');
 
-  for (const client of activeClients) {
+  for (const client of Array.from(activeClients)) {
     if (client !== senderSocket && isSocketOpen(client) && (!privateType || client.isAuthorized)) {
-      try {
-        client.write(frame);
-      } catch (err) {
-        activeClients.delete(client);
-      }
+      sendSerializedWsFrame(client, payloadStr);
     }
   }
 }
@@ -3606,214 +3682,248 @@ function broadcastDiscoveredDevices() {
   });
 }
 
-// Minimal WebSocket framing parser
-function createWebSocketServer(server) {
+function getSharedWebSocketServer() {
+  if (sharedWss) return sharedWss;
+
+  sharedWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_WS_PAYLOAD_BYTES,
+    perMessageDeflate: false,
+    skipUTF8Validation: false,
+    maxPendingAutoPongs: MAX_WS_PENDING_AUTO_PONGS,
+    clientTracking: false,
+  });
+
+  sharedWss.on('error', (err) => {
+    console.warn(`[Bridge WS] Server error: ${err && err.message ? err.message : err}`);
+  });
+
+  if (!wsHeartbeatTimer) {
+    wsHeartbeatTimer = setInterval(() => {
+      const now = Date.now();
+      for (const ws of Array.from(activeClients)) {
+        if (!isSocketOpen(ws)) {
+          cleanupWsClient(ws, false);
+          continue;
+        }
+        if (ws.isAlive === false || (ws.lastSeen && now - ws.lastSeen > WS_IDLE_TIMEOUT_MS)) {
+          try {
+            if (typeof ws.terminate === 'function') ws.terminate();
+            else if (typeof ws.destroy === 'function') ws.destroy();
+          } catch (_) {}
+          cleanupWsClient(ws, true);
+          continue;
+        }
+        if (typeof ws.ping === 'function') {
+          ws.isAlive = false;
+          try {
+            ws.ping();
+          } catch (_) {
+            cleanupWsClient(ws, false);
+          }
+        }
+      }
+    }, WS_HEARTBEAT_INTERVAL_MS);
+    if (typeof wsHeartbeatTimer.unref === 'function') wsHeartbeatTimer.unref();
+  }
+
+  return sharedWss;
+}
+
+// Maintained RFC 6455 WebSocket server with strict pre-upgrade admission (Step 07)
+function createWebSocketServer(server, scheme = 'http') {
+  const wss = getSharedWebSocketServer();
+
   server.on('upgrade', (req, socket, head) => {
-    const key = req.headers['sec-websocket-key'];
-    if (!key) {
-      socket.destroy();
+    socket.on('error', () => {});
+
+    const rawRemoteAddr = socket.remoteAddress || '';
+    const normRemoteIp = getNormalizedSocketIp(rawRemoteAddr);
+    const boundPort = (req.socket && req.socket.localPort) || PORT;
+
+    // 1. Require RFC 6455 version 13 (blocks legacy draft Sec-WebSocket-Origin mismatch)
+    if (req.headers['sec-websocket-version'] !== '13') {
+      writeUpgradeRejection(socket, 400, 'Bad Request: Unsupported WebSocket version');
       return;
     }
 
-    const acceptKey = crypto
-      .createHash('sha1')
-      .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
-      .digest('base64');
-
-    const responseHeaders = [
-      'HTTP/1.1 101 Switching Protocols',
-      'Upgrade: websocket',
-      'Connection: Upgrade',
-      `Sec-WebSocket-Accept: ${acceptKey}`,
-    ];
-
-    socket.write(responseHeaders.join('\r\n') + '\r\n\r\n');
-
-    const simRemote = req.headers['x-simulate-remote-ip'];
-    const isLoopback = (socket.remoteAddress === '127.0.0.1' || socket.remoteAddress === '::1' || socket.remoteAddress === '::ffff:127.0.0.1');
-    socket.isLocalDesktop = Boolean(isLoopback && !simRemote);
-    socket.isAuthorized = socket.isLocalDesktop;
-    socket.deviceId = null;
-    socket.deviceName = null;
-    socket.deviceModel = null;
-    socket.isSokoMobile = false;
-    if (simRemote) {
-      socket.simulatedRemoteIp = simRemote;
+    // 2. Strict Host & Origin validation (including duplicate-header detection via rawHeaders).
+    // Note: x-simulate-remote-ip never bypasses Host/Origin validation or connection limits.
+    const upgradePolicy = corsHardener.validateUpgradeRequest(req, {
+      scheme: scheme === 'https' || (req.socket && req.socket.encrypted) ? 'https' : 'http',
+      boundPort,
+      loopbackOnly: true,
+      allowDevOrigins: process.env.SOKO_ALLOW_DEV_ORIGINS === '1',
+      allowElectronFileOrigin: process.env.SOKO_ALLOW_ELECTRON_FILE_ORIGIN !== '0',
+    });
+    if (!upgradePolicy.allowed) {
+      writeUpgradeRejection(socket, upgradePolicy.status || 403, upgradePolicy.reason || 'Upgrade rejected');
+      return;
     }
-    socket.connectedAt = Date.now();
-    socket.lastSeen = Date.now();
+
+    // 3. Guard against already-closed sockets before reserving a pending slot
+    if (socket.destroyed || !socket.readable || !socket.writable) {
+      return;
+    }
+
+    // 4. Bounded global, pending, and non-loopback per-IP admission before upgrade
+    if (pendingWsUpgrades >= MAX_PENDING_WS_UPGRADES || activeClients.size + pendingWsUpgrades >= MAX_WS_CLIENTS) {
+      writeUpgradeRejection(socket, 503, 'Service Unavailable: WebSocket connection limit reached');
+      return;
+    }
+    const isRealLoopback = isLoopbackIp(rawRemoteAddr);
+    const ipPending = pendingWsByIp.get(normRemoteIp) || 0;
+    if (!isRealLoopback && countActiveWsForIp(normRemoteIp) + ipPending >= MAX_WS_PER_NON_LOOPBACK_IP) {
+      writeUpgradeRejection(socket, 429, 'Too Many Requests: Per-client WebSocket limit reached');
+      return;
+    }
+
+    pendingWsUpgrades++;
+    pendingWsByIp.set(normRemoteIp, ipPending + 1);
+    let upgradeSettled = false;
+
+    const releasePending = () => {
+      if (upgradeSettled) return;
+      upgradeSettled = true;
+      clearTimeout(handshakeTimer);
+      pendingWsUpgrades = Math.max(0, pendingWsUpgrades - 1);
+      const cur = pendingWsByIp.get(normRemoteIp) || 0;
+      if (cur <= 1) pendingWsByIp.delete(normRemoteIp);
+      else pendingWsByIp.set(normRemoteIp, cur - 1);
+      socket.removeListener('close', releasePending);
+    };
+
+    const handshakeTimer = setTimeout(() => {
+      releasePending();
+      if (!socket.destroyed) socket.destroy();
+    }, WS_HANDSHAKE_TIMEOUT_MS);
+    if (typeof handshakeTimer.unref === 'function') handshakeTimer.unref();
+
+    socket.once('close', releasePending);
 
     try {
-      Object.defineProperty(socket, 'readyState', {
-        get() {
-          if (socket.destroyed || socket.closed || socket._closed) {
-            return WebSocket.CLOSED;
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        releasePending();
+
+        // Re-check global limit defensively in case of synchronous race
+        if (activeClients.size >= MAX_WS_CLIENTS) {
+          ws.on('error', () => {});
+          try { ws.close(1013, 'Connection limit reached'); } catch (_) {}
+          const killTimer = setTimeout(() => {
+            try { ws.terminate(); } catch (_) {}
+          }, 1000);
+          if (typeof killTimer.unref === 'function') killTimer.unref();
+          ws.once('close', () => clearTimeout(killTimer));
+          return;
+        }
+
+        const simRemote = req.headers['x-simulate-remote-ip'];
+        ws.remoteAddress = rawRemoteAddr;
+        ws.encrypted = scheme === 'https' || Boolean(req.socket && req.socket.encrypted);
+        ws.isLocalDesktop = Boolean(isRealLoopback && !simRemote);
+        ws.isAuthorized = ws.isLocalDesktop;
+        ws.deviceId = null;
+        ws.deviceName = null;
+        ws.deviceModel = null;
+        ws.isSokoMobile = false;
+        if (simRemote) {
+          ws.simulatedRemoteIp = simRemote;
+        }
+        ws.connectedAt = Date.now();
+        ws.lastSeen = Date.now();
+        ws.isAlive = true;
+
+        ws.on('pong', () => {
+          ws.isAlive = true;
+          ws.lastSeen = Date.now();
+        });
+
+        ws.on('message', (data, isBinary) => {
+          ws.isAlive = true;
+          ws.lastSeen = Date.now();
+          if (isBinary) {
+            try { ws.close(1003, 'Text frames only'); } catch (_) {}
+            return;
           }
-          return WebSocket.OPEN;
-        },
-        configurable: true,
+          const messageStr = Buffer.isBuffer(data) ? data.toString('utf8') : String(data);
+          handleWsMessage(ws, messageStr);
+        });
+
+        ws.on('close', () => cleanupWsClient(ws, true));
+        ws.on('error', () => cleanupWsClient(ws, false));
+
+        activeClients.add(ws);
+        console.log(`[Bridge WS] Client connected from ${ws.remoteAddress} (local: ${ws.isLocalDesktop}, simRemote: ${Boolean(simRemote)}). Total active: ${activeClients.size}`);
+
+        const discovered = getDiscoveredUnpairedDevices();
+
+        // Send Welcome / Handshake packet
+        sendWsPacket(ws, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'BRIDGE_STATUS',
+          payload: {
+            status: 'online',
+            service: 'Soko Connection Bridge',
+            version: appVersion,
+            activeClients: activeClients.size,
+            localIps: getLocalIps(),
+            port: PORT,
+            sasPin: ws.isLocalDesktop ? activeSasPin : undefined,
+            requiresPairing: !ws.isAuthorized,
+            pairedDevice: pairedDevice && pairedDevice.isAuthorized ? pairedDevice : null,
+            discoveredDevice: discovered[0] || null,
+            discoveredDevices: discovered,
+            certFingerprint: tlsEngine.getFingerprint(),
+            tlsEnabled: true,
+          },
+        });
+
+        // Agent telemetry contains task text; only paired clients may receive it.
+        if (ws.isAuthorized) {
+          const initialActivity = currentAgentActivity || checkActiveAgentActivity();
+          sendWsPacket(ws, {
+            magic: 'SK',
+            version: 1,
+            packetId: Date.now(),
+            timestamp: Date.now(),
+            packetType: 'AGENT_ACTIVITY_STATUS',
+            payload: initialActivity,
+          });
+        }
+
+        // Notify other clients (e.g. desktop) about active client count & discovered devices
+        broadcastPacket({
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'BRIDGE_STATUS',
+          payload: {
+            status: 'online',
+            service: 'Soko Connection Bridge',
+            version: appVersion,
+            activeClients: activeClients.size,
+            localIps: getLocalIps(),
+            port: PORT,
+            pairedDevice: pairedDevice && pairedDevice.isAuthorized ? pairedDevice : null,
+            discoveredDevice: discovered[0] || null,
+            discoveredDevices: discovered,
+            certFingerprint: tlsEngine.getFingerprint(),
+            tlsEnabled: true,
+          },
+        }, ws);
       });
-    } catch (_) {}
-
-    activeClients.add(socket);
-    console.log(`[Bridge WS] Client connected from ${socket.remoteAddress} (local: ${socket.isLocalDesktop}, simRemote: ${Boolean(simRemote)}). Total active: ${activeClients.size}`);
-
-    // Clean up discovered devices
-    const discovered = getDiscoveredUnpairedDevices();
-
-    // Send Welcome / Handshake packet
-    sendWsPacket(socket, {
-      magic: 'SK',
-      version: 1,
-      packetId: Date.now(),
-      timestamp: Date.now(),
-      packetType: 'BRIDGE_STATUS',
-      payload: {
-        status: 'online',
-        service: 'Soko Connection Bridge',
-        version: appVersion,
-        activeClients: activeClients.size,
-        localIps: getLocalIps(),
-        port: PORT,
-        sasPin: socket.isLocalDesktop ? activeSasPin : undefined,
-        requiresPairing: !socket.isAuthorized,
-        pairedDevice: pairedDevice && pairedDevice.isAuthorized ? pairedDevice : null,
-        discoveredDevice: discovered[0] || null,
-        discoveredDevices: discovered,
-        certFingerprint: tlsEngine.getFingerprint(),
-        tlsEnabled: true,
-      },
-    });
-
-    // Agent telemetry contains task text; only paired clients may receive it.
-    if (socket.isAuthorized) {
-      const initialActivity = currentAgentActivity || checkActiveAgentActivity();
-      sendWsPacket(socket, {
-        magic: 'SK',
-        version: 1,
-        packetId: Date.now(),
-        timestamp: Date.now(),
-        packetType: 'AGENT_ACTIVITY_STATUS',
-        payload: initialActivity,
-      });
+    } catch (_) {
+      releasePending();
+      if (!socket.destroyed) socket.destroy();
     }
-
-    // Notify other clients (e.g. desktop) about active client count & discovered devices
-    broadcastPacket({
-      magic: 'SK',
-      version: 1,
-      packetId: Date.now(),
-      timestamp: Date.now(),
-      packetType: 'BRIDGE_STATUS',
-      payload: {
-        status: 'online',
-        service: 'Soko Connection Bridge',
-        version: appVersion,
-        activeClients: activeClients.size,
-        localIps: getLocalIps(),
-        port: PORT,
-        pairedDevice: pairedDevice && pairedDevice.isAuthorized ? pairedDevice : null,
-        discoveredDevice: discovered[0] || null,
-        discoveredDevices: discovered,
-        certFingerprint: tlsEngine.getFingerprint(),
-        tlsEnabled: true,
-      },
-    }, socket);
-
-    socket.wsPending = Buffer.alloc(0);
-    socket.on('data', (buffer) => handleWsData(socket, buffer));
-    if (head && head.length) handleWsData(socket, head);
-
-    socket.on('close', () => {
-      removeStreamSubscriber(null, socket);
-      activeClients.delete(socket);
-      console.log(`[Bridge WS] Client disconnected. Total active: ${activeClients.size}`);
-
-      // Check if any authorized mobile companion client remains active
-      const remainingAuthorized = Array.from(activeClients).some((c) => !c.isLocalDesktop && c.isAuthorized);
-      if (!remainingAuthorized) {
-        pairedDevice = null;
-      }
-
-      broadcastDiscoveredDevices();
-    });
-
-    socket.on('error', () => {
-      removeStreamSubscriber(null, socket);
-      activeClients.delete(socket);
-      const remainingAuthorized = Array.from(activeClients).some((c) => !c.isLocalDesktop && c.isAuthorized);
-      if (!remainingAuthorized) {
-        pairedDevice = null;
-      }
-      broadcastDiscoveredDevices();
-    });
   });
 }
 
-function handleWsData(socket, chunk) {
-  socket.wsPending = Buffer.concat([socket.wsPending || Buffer.alloc(0), chunk]);
-  while (socket.wsPending.length >= 2) {
-    const pending = socket.wsPending;
-    const opcode = pending[0] & 0x0f;
-    const isFinal = (pending[0] & 0x80) !== 0;
-    const isMasked = (pending[1] & 0x80) !== 0;
-    let payloadLength = pending[1] & 0x7f;
-    let headerLength = 2;
-    if (payloadLength === 127 || !isMasked || !isFinal || ![1, 8, 9, 10].includes(opcode)) {
-      socket.destroy();
-      return;
-    }
-    if (payloadLength === 126) {
-      if (pending.length < 4) return;
-      payloadLength = pending.readUInt16BE(2);
-      headerLength = 4;
-    }
-    const frameLength = headerLength + 4 + payloadLength;
-    if (pending.length < frameLength) {
-      if (pending.length > 65550) socket.destroy();
-      return;
-    }
-    const frame = Buffer.from(pending.subarray(0, frameLength));
-    socket.wsPending = pending.subarray(frameLength);
-    if (opcode === 8) { socket.end(); return; }
-    if (opcode === 9 || opcode === 10) continue;
-    handleWsFrame(socket, frame);
-    if (socket.destroyed) return;
-  }
-}
-
-function handleWsFrame(socket, buffer) {
-  if (buffer.length < 2) return;
-  const secondByte = buffer[1];
-  const isMasked = (secondByte & 0x80) === 0x80;
-  let payloadLength = secondByte & 0x7f;
-  let currentOffset = 2;
-
-  if (payloadLength === 126) {
-    if (buffer.length < 4) return;
-    payloadLength = buffer.readUInt16BE(2);
-    currentOffset += 2;
-  } else if (payloadLength === 127) {
-    return; // Ignore frames > 64KB for safety
-  }
-
-  let maskingKey = null;
-  if (isMasked) {
-    if (buffer.length < currentOffset + 4) return;
-    maskingKey = buffer.slice(currentOffset, currentOffset + 4);
-    currentOffset += 4;
-  }
-
-  if (buffer.length < currentOffset + payloadLength) return;
-
-  const payload = buffer.slice(currentOffset, currentOffset + payloadLength);
-  if (isMasked && maskingKey) {
-    for (let i = 0; i < payload.length; i++) {
-      payload[i] ^= maskingKey[i % 4];
-    }
-  }
-
-  const messageStr = payload.toString('utf8');
+function handleWsMessage(socket, messageStr) {
   try {
     let packet = JSON.parse(messageStr);
 
@@ -3940,11 +4050,11 @@ function handleWsFrame(socket, buffer) {
     // Handle COMPANION_DISCONNECT / DISCONNECT: graceful teardown from mobile
     if (packet.packetType === 'COMPANION_DISCONNECT' || packet.packetType === 'DISCONNECT') {
       socket.isSokoMobile = false;
-      activeClients.delete(socket);
+      cleanupWsClient(socket, true);
       try {
-        socket.destroy();
+        if (typeof socket.terminate === 'function') socket.terminate();
+        else if (typeof socket.destroy === 'function') socket.destroy();
       } catch (_) {}
-      broadcastDiscoveredDevices();
       return;
     }
 
@@ -4249,7 +4359,7 @@ function handleWsFrame(socket, buffer) {
         if (approved) {
           const normPendingIp = normalizeIp(pending.ip);
           const matchedSockets = new Set();
-          if (pending.socket && !pending.socket.destroyed) {
+          if (pending.socket && isSocketOpen(pending.socket)) {
             matchedSockets.add(pending.socket);
           }
           for (const client of activeClients) {
@@ -5341,7 +5451,7 @@ const serverHandler = (req, res) => {
     const devices = scanAvailableDevices();
     for (const client of activeClients) {
       if (!client || client.isLocalDesktop || client.isAuthorized) continue;
-      if (client.destroyed || client.closed) continue;
+      if (!isSocketOpen(client)) continue;
       const cleanIp = client.simulatedRemoteIp || normalizeIp(client.remoteAddress) || '127.0.0.1';
       const devId = client.deviceId || `wifi-companion-${cleanIp}`;
       if (!devices.some((x) => x.id === devId || x.deviceId === devId)) {
@@ -5486,7 +5596,7 @@ const serverHandler = (req, res) => {
         // Find companion sockets and authorize
         const normPendingIp = normalizeIp(pending.ip);
         const matchedSockets = new Set();
-        if (pending.socket && !pending.socket.destroyed) {
+        if (pending.socket && isSocketOpen(pending.socket)) {
           matchedSockets.add(pending.socket);
         }
 
@@ -6811,8 +6921,8 @@ const httpsServer = https.createServer({
 // Preserve server reference for backward compatibility
 const server = httpServer;
 
-createWebSocketServer(httpServer);
-createWebSocketServer(httpsServer);
+createWebSocketServer(httpServer, 'http');
+createWebSocketServer(httpsServer, 'https');
 
 const masterServer = net.createServer((socket) => {
   tlsEngine.multiplexSocket(socket, httpServer, httpsServer);
@@ -6826,7 +6936,8 @@ function startServer(portToTry) {
   });
 
   masterServer.listen(portToTry, '127.0.0.1', () => {
-    PORT = portToTry;
+    const addr = masterServer.address();
+    PORT = addr && typeof addr === 'object' ? addr.port : portToTry;
     corsHardener.setPort(PORT);
     console.log('================================================================');
     console.log(` Soko Universal Connection Bridge running on port ${PORT} (loopback only)`);

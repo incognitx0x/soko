@@ -245,6 +245,46 @@ try {
     assert.notStrictEqual(headers['Access-Control-Allow-Origin'], '*');
   });
 
+  it('Strictly validates WebSocket upgrade Host and Origin headers (Step 07)', () => {
+    assert.strictEqual(cors.isStrictHostAllowed('127.0.0.1:8766', 8766, { scheme: 'http' }), true);
+    assert.strictEqual(cors.isStrictHostAllowed('localhost:8766', 8766, { scheme: 'http' }), true);
+    assert.strictEqual(cors.isStrictHostAllowed('[::1]:8766', 8766, { scheme: 'http' }), true);
+    assert.strictEqual(cors.isStrictHostAllowed('127.0.0.1', 8766, { scheme: 'http' }), false);
+    assert.strictEqual(cors.isStrictHostAllowed('127.0.0.1:9999', 8766, { scheme: 'http' }), false);
+    assert.strictEqual(cors.isStrictHostAllowed('127.0.0.1:08766', 8766, { scheme: 'http' }), false);
+    assert.strictEqual(cors.isStrictHostAllowed('127.0.0.1:8766@evil.com', 8766, { scheme: 'http' }), false);
+    assert.strictEqual(cors.isStrictHostAllowed('192.168.31.210:8766', 8766, { scheme: 'http', loopbackOnly: true }), false);
+    assert.strictEqual(cors.isStrictHostAllowed('evil.com:8766', 8766, { scheme: 'http' }), false);
+
+    assert.strictEqual(cors.isStrictOriginAllowed(undefined, { scheme: 'http', boundPort: 8766 }), true);
+    assert.strictEqual(cors.isStrictOriginAllowed('http://127.0.0.1:8766', { scheme: 'http', boundPort: 8766 }), true);
+    assert.strictEqual(cors.isStrictOriginAllowed('https://127.0.0.1:8766', { scheme: 'https', boundPort: 8766 }), true);
+    assert.strictEqual(cors.isStrictOriginAllowed('https://127.0.0.1:8766', { scheme: 'http', boundPort: 8766 }), false);
+    assert.strictEqual(cors.isStrictOriginAllowed('http://127.0.0.1:8766', { scheme: 'https', boundPort: 8766 }), false);
+    assert.strictEqual(cors.isStrictOriginAllowed('http://127.0.0.1:8766/', { scheme: 'http', boundPort: 8766 }), false);
+    assert.strictEqual(cors.isStrictOriginAllowed('http://localhost:5173', { scheme: 'http', boundPort: 8766 }), false);
+    assert.strictEqual(cors.isStrictOriginAllowed('http://localhost:5173', { scheme: 'http', boundPort: 8766, allowDevOrigins: true }), true);
+    assert.strictEqual(cors.isStrictOriginAllowed('http://localhost:5173', { scheme: 'https', boundPort: 8766, allowDevOrigins: true }), false);
+    assert.strictEqual(cors.isStrictOriginAllowed('null', { scheme: 'http', boundPort: 8766 }), false);
+    assert.strictEqual(cors.isStrictOriginAllowed('file://', { scheme: 'http', boundPort: 8766 }), false);
+    assert.strictEqual(cors.isStrictOriginAllowed('file://', { scheme: 'https', boundPort: 8766, allowElectronFileOrigin: true }), true);
+    assert.strictEqual(cors.isStrictOriginAllowed('file://', { scheme: 'https', boundPort: 8766, allowElectronFileOrigin: false }), false);
+
+    // Duplicate rawHeaders rejection
+    assert.strictEqual(
+      cors.validateUpgradeRequest({ rawHeaders: ['Host', '127.0.0.1:8766', 'Host', 'evil.com'] }, { scheme: 'http', boundPort: 8766 }).status,
+      400
+    );
+    assert.strictEqual(
+      cors.validateUpgradeRequest({ rawHeaders: ['Host', '127.0.0.1:8766', 'Origin', 'http://127.0.0.1:8766', 'Origin', 'http://evil.com'] }, { scheme: 'http', boundPort: 8766 }).status,
+      403
+    );
+    assert.strictEqual(
+      cors.validateUpgradeRequest({ rawHeaders: ['Host', '127.0.0.1:8766'] }, { scheme: 'http', boundPort: 8766 }).allowed,
+      true
+    );
+  });
+
   console.log('\n[Suite 5/6] Bearer Token Lifecycle & Rotation');
   const tokenManager = new TokenManager(trustStore, { tokenTtlMs: 30 * 24 * 3600 * 1000 });
 

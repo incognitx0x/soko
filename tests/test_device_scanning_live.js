@@ -284,8 +284,7 @@ function connectRawWs(headers = {}) {
       }
 
       let buffer = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
-      socket.on('data', (chunk) => {
-        buffer = Buffer.concat([buffer, chunk]);
+      function parseBuffer() {
         while (buffer.length >= 2) {
           let len = buffer[1] & 0x7f;
           let offset = 2;
@@ -312,7 +311,12 @@ function connectRawWs(headers = {}) {
             }
           } catch (e) {}
         }
+      }
+      socket.on('data', (chunk) => {
+        buffer = Buffer.concat([buffer, chunk]);
+        parseBuffer();
       });
+      if (buffer.length) parseBuffer();
 
       function readPacketType(type, timeoutMs = 3000) {
         const existingIdx = packetQueue.findIndex((p) => p.packetType === type);
@@ -320,16 +324,19 @@ function connectRawWs(headers = {}) {
           return Promise.resolve(packetQueue.splice(existingIdx, 1)[0]);
         }
         return new Promise((resWait, rejWait) => {
-          const timer = setTimeout(() => {
-            rejWait(new Error(`Timeout waiting for packet: ${type}`));
-          }, timeoutMs);
-          waiters.push({
+          const waiter = {
             expectedType: type,
             resolve: (p) => {
               clearTimeout(timer);
               resWait(p);
             },
-          });
+          };
+          const timer = setTimeout(() => {
+            const wIdx = waiters.indexOf(waiter);
+            if (wIdx !== -1) waiters.splice(wIdx, 1);
+            rejWait(new Error(`Timeout waiting for packet: ${type}`));
+          }, timeoutMs);
+          waiters.push(waiter);
         });
       }
 

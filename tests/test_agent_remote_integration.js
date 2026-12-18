@@ -125,7 +125,7 @@ function createTestWsClient(onMessage, simulateRemote = false) {
       const key = crypto.randomBytes(16).toString('base64');
       const req = [
         'GET / HTTP/1.1',
-        'Host: 127.0.0.1',
+        `Host: 127.0.0.1:${TEST_PORT}`,
         'Upgrade: websocket',
         'Connection: Upgrade',
         `Sec-WebSocket-Key: ${key}`,

@@ -577,7 +577,7 @@ function createWsClient() {
       req.destroy(new Error('WebSocket upgrade handshake timed out'));
     }, 5000);
 
-    req.on('upgrade', (res, socket) => {
+    req.on('upgrade', (res, socket, head) => {
       if (upgradeTimer) clearTimeout(upgradeTimer);
       const packetQueue = [];
       const waiters = [];
@@ -601,9 +601,8 @@ function createWsClient() {
         socket.write(Buffer.concat([header, mask, masked]));
       }
 
-      let buffer = Buffer.alloc(0);
-      socket.on('data', (chunk) => {
-        buffer = Buffer.concat([buffer, chunk]);
+      let buffer = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
+      function parseBuffer() {
         while (buffer.length >= 2) {
           let len = buffer[1] & 0x7f;
           let offset = 2;
@@ -630,7 +629,12 @@ function createWsClient() {
             }
           } catch (e) {}
         }
+      }
+      socket.on('data', (chunk) => {
+        buffer = Buffer.concat([buffer, chunk]);
+        parseBuffer();
       });
+      if (buffer.length) parseBuffer();
 
       function readPacketType(expectedType = null, timeoutMs = 3000) {
         return new Promise((resolvePkt, rejectPkt) => {
