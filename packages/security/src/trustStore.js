@@ -14,10 +14,18 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { ensureConfigDir, getSecurityPaths, DEFAULT_TOKEN_TTL_MS } = require('./config');
+const {
+  ensureConfigDir,
+  ensurePrivateDir,
+  assertPrivateRegularFile,
+  atomicWritePrivateFile,
+  safeEqualStrings,
+  getSecurityPaths,
+  DEFAULT_TOKEN_TTL_MS,
+} = require('./config');
 
-const DEFAULT_DEVICE_SCOPES = Object.freeze(['device.read', 'telemetry.read']);
-const ALLOWED_REMOTE_SCOPES = new Set([
+// Single canonical source of truth for remote capability scopes (Step 12: all 12 enforced)
+const ENFORCED_REMOTE_CAPABILITIES = Object.freeze([
   'device.read',
   'telemetry.read',
   'agent.read',
@@ -31,6 +39,11 @@ const ALLOWED_REMOTE_SCOPES = new Set([
   'notify.write',
   'auth.refresh',
 ]);
+const RESERVED_REMOTE_CAPABILITIES = Object.freeze([]);
+const REMOTE_CAPABILITIES = ENFORCED_REMOTE_CAPABILITIES;
+const DEFAULT_DEVICE_SCOPES = Object.freeze(['device.read', 'telemetry.read', 'auth.refresh']);
+const ALLOWED_REMOTE_SCOPES = new Set(REMOTE_CAPABILITIES);
+const UNSAFE_DEVICE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function normalizeScopes(rawScopes) {
   if (!Array.isArray(rawScopes)) return [...DEFAULT_DEVICE_SCOPES];
@@ -64,30 +77,38 @@ class TrustStore {
     this.store.clear();
     const filePath = this.paths.trustStorePath;
 
-    // Check if new store exists
+    // Check if new store exists (fail closed on corrupt/symlinked store — never fall back to legacy credentials)
     if (fs.existsSync(filePath)) {
       try {
+        assertPrivateRegularFile(filePath, true);
         const raw = fs.readFileSync(filePath, 'utf8');
         const data = JSON.parse(raw);
-        for (const [id, record] of Object.entries(data)) {
-          this.store.set(id, this._normalizeRecord(id, record));
+        if (data && typeof data === 'object' && !Array.isArray(data)) {
+          for (const [id, record] of Object.entries(data)) {
+            if (UNSAFE_DEVICE_KEYS.has(id) || !record || typeof record !== 'object') continue;
+            this.store.set(id, this._normalizeRecord(id, record));
+          }
         }
-        this._ensureFilePermissions(filePath);
         return this.store;
       } catch (err) {
-        console.warn('[TrustStore] Error loading trust store, attempting fallback:', err.message);
+        console.error('[TrustStore] Error loading trust store (failing closed, skipping legacy fallback):', err.message);
+        return this.store;
       }
     }
 
-    // Check for legacy trust store in transfers/
+    // Check for legacy trust store in transfers/ (only when no new store exists)
     const legacyPath = path.join(this.legacyTransfersDir, '.trust_store.json');
     if (fs.existsSync(legacyPath)) {
       try {
+        assertPrivateRegularFile(legacyPath, true);
         console.log(`[TrustStore] Migrating legacy trust store from ${legacyPath} to ${filePath}...`);
         const raw = fs.readFileSync(legacyPath, 'utf8');
         const data = JSON.parse(raw);
-        for (const [id, record] of Object.entries(data)) {
-          this.store.set(id, this._normalizeRecord(id, record));
+        if (data && typeof data === 'object' && !Array.isArray(data)) {
+          for (const [id, record] of Object.entries(data)) {
+            if (UNSAFE_DEVICE_KEYS.has(id) || !record || typeof record !== 'object') continue;
+            this.store.set(id, this._normalizeRecord(id, record));
+          }
         }
         this.save();
         console.log(`[TrustStore] Successfully migrated ${this.store.size} device(s) to secure trust store.`);
@@ -133,24 +154,14 @@ class TrustStore {
    */
   save() {
     try {
-      ensureConfigDir(this.configDir);
+      ensurePrivateDir(this.configDir);
       const filePath = this.paths.trustStorePath;
-      const tmpPath = `${filePath}.tmp.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
-      const obj = Object.fromEntries(this.store);
+      const obj = Object.create(null);
+      for (const [k, v] of this.store.entries()) {
+        if (!UNSAFE_DEVICE_KEYS.has(k)) obj[k] = v;
+      }
       const json = JSON.stringify(obj, null, 2);
-
-      // Write to temp file with 0600 mode
-      fs.writeFileSync(tmpPath, json, {
-        encoding: 'utf8',
-        mode: 0o600,
-      });
-
-      // Set explicit permissions before atomic rename (POSIX)
-      this._ensureFilePermissions(tmpPath);
-
-      // Atomic replace
-      fs.renameSync(tmpPath, filePath);
-      this._ensureFilePermissions(filePath);
+      atomicWritePrivateFile(filePath, json);
       return true;
     } catch (e) {
       console.warn('[TrustStore] Failed to atomically save trust store:', e.message);
@@ -159,13 +170,11 @@ class TrustStore {
   }
 
   /**
-   * Sets strict file permissions (0600: read/write by owner only).
+   * Sets strict file permissions (0600: read/write by owner only) after verifying non-symlink regular file.
    */
   _ensureFilePermissions(filePath) {
-    if (os.platform() !== 'win32' && fs.existsSync(filePath)) {
-      try {
-        fs.chmodSync(filePath, 0o600);
-      } catch {}
+    if (fs.existsSync(filePath)) {
+      assertPrivateRegularFile(filePath, true);
     }
   }
 
@@ -214,29 +223,31 @@ class TrustStore {
   }
 
   /**
-   * Finds a device record by Bearer token.
+   * Finds a device record by Bearer token using full-scan constant-time comparison.
    */
   findByToken(token) {
-    if (!token) return null;
-    for (const [id, dev] of this.store.entries()) {
-      if (dev && dev.token === token) {
-        return dev;
+    if (typeof token !== 'string' || !token) return null;
+    let matched = null;
+    for (const [, dev] of this.store.entries()) {
+      if (dev && typeof dev.token === 'string' && safeEqualStrings(dev.token, token)) {
+        matched = dev;
       }
     }
-    return null;
+    return matched;
   }
 
   /**
-   * Finds a device record by refresh token.
+   * Finds a device record by refresh token using full-scan constant-time comparison.
    */
   findByRefreshToken(refreshToken) {
-    if (!refreshToken) return null;
-    for (const [id, dev] of this.store.entries()) {
-      if (dev && dev.refreshToken === refreshToken) {
-        return dev;
+    if (typeof refreshToken !== 'string' || !refreshToken) return null;
+    let matched = null;
+    for (const [, dev] of this.store.entries()) {
+      if (dev && typeof dev.refreshToken === 'string' && safeEqualStrings(dev.refreshToken, refreshToken)) {
+        matched = dev;
       }
     }
-    return null;
+    return matched;
   }
 
   getScopes(deviceId) {
@@ -262,7 +273,7 @@ class TrustStore {
     target.scopes = normalized;
     if (target.sessionKey) {
       for (const rec of this.store.values()) {
-        if (rec && rec.sessionKey === target.sessionKey) {
+        if (rec && typeof rec.sessionKey === 'string' && safeEqualStrings(rec.sessionKey, target.sessionKey)) {
           rec.scopes = [...normalized];
         }
       }
@@ -276,4 +287,10 @@ class TrustStore {
   }
 }
 
-module.exports = { TrustStore };
+module.exports = {
+  TrustStore,
+  REMOTE_CAPABILITIES,
+  ENFORCED_REMOTE_CAPABILITIES,
+  RESERVED_REMOTE_CAPABILITIES,
+  DEFAULT_DEVICE_SCOPES,
+};

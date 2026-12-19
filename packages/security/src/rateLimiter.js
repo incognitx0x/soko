@@ -104,6 +104,7 @@ class RateLimiter {
     let record = this.ipRecords.get(ip);
 
     if (!record) {
+      this._evictIfFull(now);
       record = {
         attempts: 0,
         lastAttempt: now,
@@ -192,6 +193,29 @@ class RateLimiter {
     }
   }
 
+  _evictIfFull(now) {
+    const maxRecords = this.config.MAX_RECORDS || 1024;
+    if (this.ipRecords.size < maxRecords) return;
+    this.cleanupStaleRecords();
+    if (this.ipRecords.size < maxRecords) return;
+    // Prefer evicting oldest unblocked record so attackers cannot evict active IP blocks
+    let victimKey = null;
+    let victimTime = Infinity;
+    for (const [k, rec] of this.ipRecords.entries()) {
+      const isBlocked = rec.blockedUntil && rec.blockedUntil > now;
+      if (!isBlocked && rec.lastAttempt < victimTime) {
+        victimTime = rec.lastAttempt;
+        victimKey = k;
+      }
+    }
+    if (victimKey === null) {
+      victimKey = this.ipRecords.keys().next().value;
+    }
+    if (victimKey !== undefined && victimKey !== null) {
+      this.ipRecords.delete(victimKey);
+    }
+  }
+
   /**
    * Cleans up stale records older than RECORD_TTL_MS.
    */
@@ -221,4 +245,52 @@ class RateLimiter {
   }
 }
 
-module.exports = { RateLimiter };
+/**
+ * Bounded fixed-window rate limiter keyed by device/IP (reconnect-resistant).
+ */
+class FixedWindowLimiter {
+  constructor(options = {}) {
+    this.windowMs = options.windowMs || 60_000;
+    this.maxRequests = options.maxRequests || 60;
+    this.maxEntries = options.maxEntries || 1024;
+    this.buckets = new Map();
+  }
+
+  consume(key, cost = 1) {
+    const safeKey = String(key || 'unknown');
+    const now = Date.now();
+    let rec = this.buckets.get(safeKey);
+    if (!rec || now >= rec.resetAt) {
+      if (!rec && this.buckets.size >= this.maxEntries) {
+        for (const [k, v] of this.buckets.entries()) {
+          if (now >= v.resetAt) this.buckets.delete(k);
+        }
+        if (this.buckets.size >= this.maxEntries) {
+          const oldest = this.buckets.keys().next().value;
+          if (oldest !== undefined) this.buckets.delete(oldest);
+        }
+      }
+      rec = { count: 0, resetAt: now + this.windowMs };
+      this.buckets.set(safeKey, rec);
+    }
+    if (rec.count + cost > this.maxRequests) {
+      return {
+        allowed: false,
+        retryAfter: Math.max(1, Math.ceil((rec.resetAt - now) / 1000)),
+        remaining: 0,
+      };
+    }
+    rec.count += cost;
+    return {
+      allowed: true,
+      retryAfter: 0,
+      remaining: Math.max(0, this.maxRequests - rec.count),
+    };
+  }
+
+  reset() {
+    this.buckets.clear();
+  }
+}
+
+module.exports = { RateLimiter, FixedWindowLimiter };

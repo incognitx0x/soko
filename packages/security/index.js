@@ -9,13 +9,23 @@ const {
   DEFAULT_TOKEN_TTL_MS,
   DEFAULT_PORT,
   RATE_LIMIT_CONFIG,
+  safeEqualStrings,
   resolveConfigDir,
   ensureConfigDir,
+  ensurePrivateDir,
+  assertPrivateRegularFile,
+  atomicWritePrivateFile,
   getSecurityPaths,
 } = require('./src/config');
 
-const { TrustStore } = require('./src/trustStore');
-const { RateLimiter } = require('./src/rateLimiter');
+const {
+  TrustStore,
+  REMOTE_CAPABILITIES,
+  ENFORCED_REMOTE_CAPABILITIES,
+  RESERVED_REMOTE_CAPABILITIES,
+  DEFAULT_DEVICE_SCOPES,
+} = require('./src/trustStore');
+const { RateLimiter, FixedWindowLimiter } = require('./src/rateLimiter');
 const { CorsHardener } = require('./src/corsHardener');
 const { TokenManager } = require('./src/tokenManager');
 const { TlsEngine } = require('./src/tlsEngine');
@@ -26,15 +36,24 @@ module.exports = {
   DEFAULT_TOKEN_TTL_MS,
   DEFAULT_PORT,
   RATE_LIMIT_CONFIG,
+  REMOTE_CAPABILITIES,
+  ENFORCED_REMOTE_CAPABILITIES,
+  RESERVED_REMOTE_CAPABILITIES,
+  DEFAULT_DEVICE_SCOPES,
 
-  // Path resolution
+  // Path resolution & private file helpers
+  safeEqualStrings,
   resolveConfigDir,
   ensureConfigDir,
+  ensurePrivateDir,
+  assertPrivateRegularFile,
+  atomicWritePrivateFile,
   getSecurityPaths,
 
   // Core Security Classes
   TrustStore,
   RateLimiter,
+  FixedWindowLimiter,
   CorsHardener,
   TokenManager,
   TlsEngine,

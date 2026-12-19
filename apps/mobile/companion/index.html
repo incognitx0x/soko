@@ -2541,7 +2541,10 @@
         if (res.ok) {
           updatePairingUI('pending', 'PIN accepted! Tap "Approve" on your Desktop Dynamic Island to link.');
           showToast('PIN Verified! Click Approve on your Desktop Island.', 'success');
-          startPairStatusPolling(payload.deviceId);
+          if (data.pollToken) {
+            try { sessionStorage.setItem('soko_pair_poll_token', data.pollToken); } catch {}
+          }
+          startPairStatusPolling(payload.deviceId, data.pollToken || '');
           return true;
         } else {
           const friendlyError = data.error === 'PIN_MISMATCH' || (data.error && data.error.includes('PIN'))
@@ -2564,12 +2567,14 @@
       }
     }
 
-    function startPairStatusPolling(deviceId) {
+    function startPairStatusPolling(deviceId, pollToken = '') {
       if (pairPollTimer) clearInterval(pairPollTimer);
       pairPollTimer = setInterval(async () => {
         try {
           const httpBase = getHttpBaseUrl();
-          const res = await fetch(`${httpBase}/api/pair/status?deviceId=${encodeURIComponent(deviceId)}`);
+          const savedPoll = pollToken || (function () { try { return sessionStorage.getItem('soko_pair_poll_token') || ''; } catch { return ''; } })();
+          const headers = savedPoll ? { 'X-Soko-Poll-Token': savedPoll } : {};
+          const res = await fetch(`${httpBase}/api/pair/status?deviceId=${encodeURIComponent(deviceId)}`, { headers });
           if (res.ok) {
             const data = await res.json();
             if (data.status === 'paired' && data.token) {
@@ -3942,7 +3947,7 @@
       }
       // 2. HTTP POST fallback
       try {
-        const token = localStorage.getItem('soko_bearer_token');
+        const token = getPairToken();
         await fetch(`${getHttpBaseUrl()}/api/audio/control`, {
           method: 'POST',
           headers: {
@@ -3959,7 +3964,7 @@
         sendPacket('AUDIO_MUTE_SPEAKER', { action: 'toggle' });
       }
       try {
-        const token = localStorage.getItem('soko_bearer_token');
+        const token = getPairToken();
         const res = await fetch(`${getHttpBaseUrl()}/api/audio/mute-speaker`, {
           method: 'POST',
           headers: {

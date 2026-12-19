@@ -81,6 +81,10 @@ class TokenManager {
       return { success: false, error: 'DEVICE_MISMATCH' };
     }
 
+    if (typeof this.trustStore.hasScope === 'function' && !this.trustStore.hasScope(device.id, 'auth.refresh')) {
+      return { success: false, error: 'SCOPE_DENIED' };
+    }
+
     // Rotate: generate new token and new refresh token
     const newPair = this.createTokenPair();
     device.token = newPair.token;

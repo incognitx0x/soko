@@ -322,6 +322,13 @@ async function run() {
     await desktop.waitFor('BRIDGE_STATUS');
     const devA = await pairDevice(port, desktop, 'dev-iso-a', 'Phone A', '192.168.70.10');
     const devB = await pairDevice(port, desktop, 'dev-iso-b', 'Phone B', '192.168.70.20');
+    for (const dev of [devA, devB]) {
+      const scopeRes = await httpJson(port, 'POST', '/api/devices/scopes', {
+        deviceId: dev.deviceId,
+        scopes: ['device.read', 'telemetry.read', 'auth.refresh', 'files.write', 'files.read'],
+      });
+      assert.strictEqual(scopeRes.status, 200);
+    }
 
     await itAsync('Two remote devices upload concurrently with the SAME filename without overwriting each other', async () => {
       const bodyA = Buffer.from('A'.repeat(256));

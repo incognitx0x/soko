@@ -79,6 +79,7 @@ try {
 const {
   TrustStore,
   RateLimiter,
+  FixedWindowLimiter,
   CorsHardener,
   TokenManager,
   TlsEngine,
@@ -87,6 +88,7 @@ const {
   SasPin,
   CertFingerprint,
   ReplayGuard,
+  safeEqualStrings,
   resolveConfigDir,
   getSecurityPaths,
   DEFAULT_TOKEN_TTL_MS,
@@ -972,16 +974,15 @@ function findValidTrustedDevice(presentedToken, presentedDeviceId) {
   let matchedId = presentedDeviceId;
   if (presentedDeviceId && trustedDevices.has(presentedDeviceId)) {
     const candidate = trustedDevices.get(presentedDeviceId);
-    if (candidate && candidate.token === presentedToken) {
+    if (candidate && typeof candidate.token === 'string' && safeEqualStrings(candidate.token, presentedToken)) {
       matchedDev = candidate;
     }
   }
   if (!matchedDev) {
     for (const [id, dev] of trustedDevices.entries()) {
-      if (dev && dev.token === presentedToken) {
+      if (dev && typeof dev.token === 'string' && safeEqualStrings(dev.token, presentedToken)) {
         matchedDev = dev;
         matchedId = id;
-        break;
       }
     }
   }
@@ -999,7 +1000,7 @@ function deleteTrustedDeviceAndAliases(deviceId) {
   trustedDevices.delete(deviceId);
   if (sk) {
     for (const [id, rec] of Array.from(trustedDevices.entries())) {
-      if (rec && rec.sessionKey === sk) {
+      if (rec && typeof rec.sessionKey === 'string' && safeEqualStrings(rec.sessionKey, sk)) {
         trustedDevices.delete(id);
       }
     }
@@ -1008,8 +1009,8 @@ function deleteTrustedDeviceAndAliases(deviceId) {
 }
 
 function generateRandomPin() {
-  const p1 = Math.floor(100 + Math.random() * 900);
-  const p2 = Math.floor(100 + Math.random() * 900);
+  const p1 = crypto.randomInt(100, 1000);
+  const p2 = crypto.randomInt(100, 1000);
   return `${p1} ${p2}`;
 }
 
@@ -1030,9 +1031,69 @@ function saveTrustStore(store) {
   trustStore.save();
 }
 
-// Step 11 (S-04): Remote feature toggles (default OFF, fail-closed 0600 JSON) & one-use confirmations
+// Step 11/12 (S-04): Remote feature toggles (default OFF, fail-closed 0600 JSON), confirmations, and non-pairing limiters
 let remoteFeatures = loadRemoteFeatures(SOKO_CONFIG_DIR);
 const confirmationManager = createConfirmationManager({ ttlMs: 60_000, maxPending: 64 });
+const authRefreshRateLimiter = new RateLimiter({ STAGE_1_ATTEMPTS: 5, STAGE_2_ATTEMPTS: 10, STAGE_3_ATTEMPTS: 20 });
+const refreshBurstLimiter = new FixedWindowLimiter({ windowMs: 60_000, maxRequests: 10, maxEntries: 1024 });
+const pairStatusLimiter = new FixedWindowLimiter({ windowMs: 60_000, maxRequests: 60, maxEntries: 1024 });
+const remoteMutationLimiter = new FixedWindowLimiter({ windowMs: 60_000, maxRequests: 60, maxEntries: 1024 });
+const MAX_AUDIO_STREAM_CLIENTS = 4;
+// Map<deviceId, { pollTokenHash, ip, expiresAt, consumed }>
+const pendingPollTokens = new Map();
+const POLL_TOKEN_TTL_MS = 5 * 60 * 1000;
+
+function issuePairPollToken(deviceId, remoteIp) {
+  const now = Date.now();
+  for (const [k, rec] of pendingPollTokens.entries()) {
+    if (rec.expiresAt <= now) pendingPollTokens.delete(k);
+  }
+  if (pendingPollTokens.size >= 128) {
+    const oldest = pendingPollTokens.keys().next().value;
+    if (oldest !== undefined) pendingPollTokens.delete(oldest);
+  }
+  const pollToken = crypto.randomBytes(32).toString('hex');
+  pendingPollTokens.set(deviceId, {
+    pollToken,
+    ip: normalizeIp(remoteIp),
+    expiresAt: now + POLL_TOKEN_TTL_MS,
+    consumed: false,
+  });
+  return pollToken;
+}
+
+function consumePairPollToken(deviceId, presentedPollToken, remoteIp) {
+  if (!deviceId || typeof presentedPollToken !== 'string' || !presentedPollToken) return false;
+  const rec = pendingPollTokens.get(deviceId);
+  if (!rec) return false;
+  if (rec.expiresAt <= Date.now()) {
+    pendingPollTokens.delete(deviceId);
+    return false;
+  }
+  if (rec.consumed) return false;
+  if (!safeEqualStrings(rec.pollToken, presentedPollToken)) return false;
+  if (rec.ip && normalizeIp(remoteIp) !== rec.ip) return false;
+  rec.consumed = true;
+  pendingPollTokens.delete(deviceId);
+  return true;
+}
+
+function sendScopeDeniedHttp(res, scope) {
+  res.writeHead(403, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ success: false, code: 'SCOPE_DENIED', error: `Missing required scope '${scope}'.` }));
+}
+
+function checkRemoteMutationRate(owner, req, res) {
+  if (!owner || owner.isLoopback) return true;
+  const key = owner.deviceKey || normalizeIp(req.socket.remoteAddress);
+  const rc = remoteMutationLimiter.consume(key);
+  if (!rc.allowed) {
+    res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': String(rc.retryAfter) });
+    res.end(JSON.stringify({ success: false, code: 'RATE_LIMITED', retryAfter: rc.retryAfter, error: 'Too many requests. Please slow down.' }));
+    return false;
+  }
+  return true;
+}
 
 function getPublicRemoteFeaturesSummary() {
   return {
@@ -1056,7 +1117,7 @@ function getDeviceAliasIds(deviceId) {
   const rec = trustedDevices.get(deviceId);
   if (rec && rec.sessionKey) {
     for (const [id, entry] of trustedDevices.entries()) {
-      if (entry && entry.sessionKey === rec.sessionKey) {
+      if (entry && typeof entry.sessionKey === 'string' && safeEqualStrings(entry.sessionKey, rec.sessionKey)) {
         ids.add(id);
       }
     }
@@ -3651,18 +3712,26 @@ process.on('exit', () => {
 
 function resolveMusicFilePath(filename) {
   const safeFilename = path.basename(filename || '');
-  if (!safeFilename) return null;
+  if (!safeFilename || safeFilename === '.' || safeFilename === '..') return null;
 
-  // 1. Check configured custom connector music cache directory
-  const customDir = getMusicCacheDir();
-  const candidate1 = path.resolve(customDir, safeFilename);
-  if (fs.existsSync(candidate1)) return candidate1;
+  const checkDir = (dir) => {
+    try {
+      const dirStat = fs.lstatSync(dir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+      const realDir = fs.realpathSync(dir);
+      const candidate = path.join(dir, safeFilename);
+      const st = fs.lstatSync(candidate);
+      if (st.isSymbolicLink() || !st.isFile()) return null;
+      const realFile = fs.realpathSync(candidate);
+      const rel = path.relative(realDir, realFile);
+      if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
+      return realFile;
+    } catch {
+      return null;
+    }
+  };
 
-  // 2. Fallback to default soko/transfers/music
-  const candidate2 = path.resolve(TRANSFERS_DIR, 'music', safeFilename);
-  if (fs.existsSync(candidate2)) return candidate2;
-
-  return null;
+  return checkDir(getMusicCacheDir()) || checkDir(path.join(TRANSFERS_DIR, 'music'));
 }
 
 function openFileOrFolder(targetPath) {
@@ -4101,12 +4170,16 @@ function sendWsPacket(socket, packet) {
   sendSerializedWsFrame(socket, payloadStr);
 }
 
-// Broadcast packet to all clients (optionally excluding sender), enforcing per-device scopes (Step 11 / S-04)
+// Broadcast packet to all clients (optionally excluding sender), enforcing owner-only & per-device scopes (Step 11/12)
 function isClientAllowedBroadcast(client, packet) {
   if (!client) return false;
   if (client.isLocalDesktop) return true;
   const type = packet.packetType || '';
-  const isPrivate = /^(AGENT_|TOKEN_STATS_|CLI_|FILE_|NOTIFICATION_POST$)/.test(type);
+  // Never broadcast active pairing PINs, pending pair PIN payloads, or host git events to remote sockets
+  if (type === 'PIN_UPDATED' || type === 'PAIR_REQUEST_PENDING' || type === 'GIT_ACTIVITY_EVENT') {
+    return false;
+  }
+  const isPrivate = /^(AGENT_|TOKEN_STATS_|CLI_|FILE_|AUDIO_|MUSIC_NOW_PLAYING$|NOTIFICATION_POST$)/.test(type);
   if (!isPrivate) return true;
   if (!client.isAuthorized || !client.deviceId) return false;
   if (type.startsWith('AGENT_')) {
@@ -4118,10 +4191,19 @@ function isClientAllowedBroadcast(client, packet) {
   if (type.startsWith('TOKEN_STATS_')) {
     return trustStore.hasScope(client.deviceId, 'telemetry.read');
   }
-  if (type === 'NOTIFICATION_POST' && packet.payload && packet.payload.packageName === 'com.soko.cli') {
-    return remoteFeatures.remoteCliEnabled === true && trustStore.hasScope(client.deviceId, 'cli.read');
+  if (type.startsWith('FILE_')) {
+    return trustStore.hasScope(client.deviceId, 'files.read');
   }
-  return true;
+  if (type.startsWith('AUDIO_') || type === 'MUSIC_NOW_PLAYING') {
+    return trustStore.hasScope(client.deviceId, 'audio.read');
+  }
+  if (type === 'NOTIFICATION_POST') {
+    if (packet.payload && packet.payload.packageName === 'com.soko.cli') {
+      return remoteFeatures.remoteCliEnabled === true && trustStore.hasScope(client.deviceId, 'cli.read');
+    }
+    return trustStore.hasScope(client.deviceId, 'device.read');
+  }
+  return false;
 }
 
 function broadcastPacket(packet, senderSocket = null) {
@@ -4439,7 +4521,7 @@ function handleWsMessage(socket, messageStr) {
 
       const devRecord = trustedDevices.get(socket.deviceId);
       const tokenValidation = tokenManager.validateToken(socket.token);
-      if (!devRecord || !devRecord.sessionKey || devRecord.token !== socket.token || tokenValidation.expired) {
+      if (!devRecord || !devRecord.sessionKey || typeof devRecord.token !== 'string' || !safeEqualStrings(devRecord.token, socket.token) || tokenValidation.expired) {
         console.warn('[Security Alert] Rejected ENCRYPTED_PACKET: session key missing or token invalidated/expired');
         sendWsPacket(socket, {
           magic: 'SK',
@@ -4576,7 +4658,7 @@ function handleWsMessage(socket, messageStr) {
 
       if (socket.isAuthorized && socket.deviceId && socket.token) {
         const authDev = trustedDevices.get(socket.deviceId);
-        if (authDev && authDev.token === socket.token && !tokenManager.validateToken(socket.token).expired) {
+        if (authDev && typeof authDev.token === 'string' && safeEqualStrings(authDev.token, socket.token) && !tokenManager.validateToken(socket.token).expired) {
           guard = authenticatedPlainReplayGuard;
           replayKey = `plain:${getSessionReplayScope(authDev)}`;
         }
@@ -4680,16 +4762,15 @@ function handleWsMessage(socket, messageStr) {
       let matchedId = presentedDeviceId;
       if (presentedDeviceId && trustedDevices.has(presentedDeviceId)) {
         const candidate = trustedDevices.get(presentedDeviceId);
-        if (candidate && candidate.token === presentedToken) {
+        if (candidate && typeof candidate.token === 'string' && safeEqualStrings(candidate.token, presentedToken)) {
           matchedDev = candidate;
         }
       }
       if (!matchedDev) {
         for (const [id, dev] of trustedDevices.entries()) {
-          if (dev && dev.token === presentedToken) {
+          if (dev && typeof dev.token === 'string' && safeEqualStrings(dev.token, presentedToken)) {
             matchedDev = dev;
             matchedId = id;
-            break;
           }
         }
       }
@@ -4772,17 +4853,16 @@ function handleWsMessage(socket, messageStr) {
       // Check if already in persistent trusted devices
       let trusted = token && deviceId ? trustedDevices.get(deviceId) : null;
       let matchedDevId = deviceId;
-      if (token && (!trusted || trusted.token !== token)) {
+      if (token && (!trusted || typeof trusted.token !== 'string' || !safeEqualStrings(trusted.token, token))) {
         for (const [id, dev] of trustedDevices.entries()) {
-          if (dev && dev.token === token) {
+          if (dev && typeof dev.token === 'string' && safeEqualStrings(dev.token, token)) {
             matchedDevId = id;
             trusted = dev;
-            break;
           }
         }
       }
 
-      if (token && trusted && trusted.token === token) {
+      if (token && trusted && typeof trusted.token === 'string' && safeEqualStrings(trusted.token, token)) {
         const tokenValidation = tokenManager.validateToken(token);
         if (tokenValidation.expired) {
           console.warn(`[Security Alert] Reconnect attempt with expired token from ${socket.remoteAddress}`);
@@ -4864,7 +4944,7 @@ function handleWsMessage(socket, messageStr) {
       }
 
       // If a token was supplied but not found in trustedDevices, session has expired / was reset
-      if (token && (!trusted || trusted.token !== token)) {
+      if (token && (!trusted || typeof trusted.token !== 'string' || !safeEqualStrings(trusted.token, token))) {
         console.warn(`[Security Alert] Reconnect attempt with unrecognized token from ${socket.remoteAddress}`);
         sendWsPacket(socket, {
           magic: 'SK',
@@ -4881,11 +4961,11 @@ function handleWsMessage(socket, messageStr) {
         return;
       }
 
-      // New device: must provide matching active PIN
-      const enteredPin = (packet.payload?.pin || '').replace(/\s+/g, '');
+      // New device: must provide matching active PIN (constant-time comparison)
+      const enteredPin = String(packet.payload?.pin || '').replace(/\s+/g, '');
       const expectedPin = activeSasPin.replace(/\s+/g, '');
 
-      if (!enteredPin || enteredPin !== expectedPin) {
+      if (!enteredPin || !safeEqualStrings(enteredPin, expectedPin)) {
         const failResult = rateLimiter.recordFailure(socket.remoteAddress);
         console.warn(`[Security Alert] Unauthorized pair attempt from ${socket.remoteAddress}. Entered: "${enteredPin}", Expected: "${expectedPin}" (Attempts: ${failResult.attempts})`);
 
@@ -5230,11 +5310,38 @@ function handleWsMessage(socket, messageStr) {
       return;
     }
 
-    // Token refresh packet from companion device (automated token rotation)
+    // Token refresh packet from companion device (Step 12: rate-limited + auth.refresh scope enforced)
     if (packet.packetType === 'TOKEN_REFRESH') {
+      const refreshIp = socket.remoteAddress;
+      const rl = authRefreshRateLimiter.checkLimit(refreshIp);
+      if (!rl.allowed) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { action: 'TOKEN_REFRESH', error: 'RATE_LIMITED', retryAfter: rl.retryAfter, message: 'Too many token refresh attempts.' },
+        });
+        return;
+      }
       const { refreshToken, deviceId } = packet.payload || {};
+      const burstKey = deviceId ? `device:${deviceId}` : `ip:${normalizeIp(refreshIp)}`;
+      const burst = refreshBurstLimiter.consume(burstKey);
+      if (!burst.allowed) {
+        sendWsPacket(socket, {
+          magic: 'SK',
+          version: 1,
+          packetId: Date.now(),
+          timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { action: 'TOKEN_REFRESH', error: 'RATE_LIMITED', retryAfter: burst.retryAfter, message: 'Refresh rate limit exceeded.' },
+        });
+        return;
+      }
       const rotateResult = tokenManager.rotateToken(refreshToken, deviceId);
       if (rotateResult.success) {
+        authRefreshRateLimiter.recordSuccess(refreshIp);
         socket.isAuthorized = true;
         socket.deviceId = rotateResult.deviceId;
         socket.token = rotateResult.token;
@@ -5254,6 +5361,9 @@ function handleWsMessage(socket, messageStr) {
           },
         });
       } else {
+        if (rotateResult.error !== 'SCOPE_DENIED') {
+          authRefreshRateLimiter.recordFailure(refreshIp);
+        }
         console.warn(`[Security Alert] Rejected invalid token refresh attempt: ${rotateResult.error}`);
         sendWsPacket(socket, {
           magic: 'SK',
@@ -5264,7 +5374,9 @@ function handleWsMessage(socket, messageStr) {
           payload: {
             action: 'TOKEN_REFRESH',
             error: rotateResult.error,
-            message: 'Failed to refresh token: session expired or invalid refresh token.',
+            message: rotateResult.error === 'SCOPE_DENIED'
+              ? "Missing required scope 'auth.refresh'."
+              : 'Failed to refresh token: session expired or invalid refresh token.',
           },
         });
       }
@@ -5679,8 +5791,22 @@ function handleWsMessage(socket, messageStr) {
       return;
     }
 
-    // Guard privileged packets against unauthorized sockets (CLI & file storage & notifications)
-    const PRIVILEGED_PACKETS = ['CLI_EXECUTE', 'FILE_OFFER', 'FILE_START', 'FILE_CANCEL', 'FILE_RETRY', 'NOTIFICATION_POST', 'AGENT_SEND_PROMPT'];
+    // Guard privileged packets against unauthorized sockets (Step 12: includes audio/music/git)
+    const PRIVILEGED_PACKETS = [
+      'CLI_EXECUTE',
+      'FILE_OFFER',
+      'FILE_START',
+      'FILE_PROGRESS',
+      'FILE_COMPLETED',
+      'FILE_CANCEL',
+      'FILE_RETRY',
+      'NOTIFICATION_POST',
+      'AGENT_SEND_PROMPT',
+      'AUDIO_CONTROL',
+      'AUDIO_MUTE_SPEAKER',
+      'MUSIC_NOW_PLAYING',
+      'GIT_ACTIVITY_EVENT',
+    ];
     if (PRIVILEGED_PACKETS.includes(packet.packetType) && !socket.isAuthorized) {
       console.warn(`[Security Alert] Blocked privileged packet ${packet.packetType} from unauthorized socket.`);
       sendWsPacket(socket, {
@@ -5698,13 +5824,22 @@ function handleWsMessage(socket, messageStr) {
       return;
     }
 
-    // Forward file offer and transfer stream packets to peer clients
+    // Forward file offer and transfer stream packets to peer clients (Step 12: files.write scope)
     if (packet.packetType === 'FILE_OFFER' || packet.packetType === 'FILE_START' || packet.packetType === 'FILE_PROGRESS' || packet.packetType === 'FILE_COMPLETED') {
+      const wsOwner = resolveWsAuthorizedOwner(socket);
+      if (!isRemoteScopeAllowed(wsOwner, 'files.write')) {
+        sendWsPacket(socket, {
+          magic: 'SK', version: 1, packetId: Date.now(), timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'SCOPE_DENIED', action: packet.packetType, error: "Missing required scope 'files.write'." },
+        });
+        return;
+      }
       broadcastPacket(packet, socket);
       return;
     }
 
-    // Cancel file transfer packet from phone or desktop (Step 10: device-owned cancellation)
+    // Cancel file transfer packet from phone or desktop (Step 10/12: files.write own or files.manage)
     if (packet.packetType === 'FILE_CANCEL') {
       const wsOwner = resolveWsAuthorizedOwner(socket);
       if (!wsOwner) {
@@ -5715,6 +5850,14 @@ function handleWsMessage(socket, messageStr) {
           timestamp: Date.now(),
           packetType: 'SECURITY_ALERT',
           payload: { status: 'unauthorized', action: 'FILE_CANCEL', error: 'Authorized device identity required.' },
+        });
+        return;
+      }
+      if (!isRemoteScopeAllowed(wsOwner, 'files.write') && !isRemoteScopeAllowed(wsOwner, 'files.manage')) {
+        sendWsPacket(socket, {
+          magic: 'SK', version: 1, packetId: Date.now(), timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'SCOPE_DENIED', action: 'FILE_CANCEL', error: "Missing required scope 'files.write' or 'files.manage'." },
         });
         return;
       }
@@ -5733,10 +5876,18 @@ function handleWsMessage(socket, messageStr) {
       return;
     }
 
-    // Retry file transfer packet from phone or desktop
+    // Retry file transfer packet from phone or desktop (Step 12: files.write scope)
     if (packet.packetType === 'FILE_RETRY') {
       const wsOwner = resolveWsAuthorizedOwner(socket);
       if (!wsOwner) return;
+      if (!isRemoteScopeAllowed(wsOwner, 'files.write')) {
+        sendWsPacket(socket, {
+          magic: 'SK', version: 1, packetId: Date.now(), timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'SCOPE_DENIED', action: 'FILE_RETRY', error: "Missing required scope 'files.write'." },
+        });
+        return;
+      }
       startSimulatedTransfer(packet.payload?.filename || 'soko-v1.0.0-release.apk', wsOwner.deviceKey, wsOwner.isLoopback);
       return;
     }
@@ -5799,15 +5950,33 @@ function handleWsMessage(socket, messageStr) {
       return;
     }
 
-    // Media player control over WebSocket (play-pause, next, prev)
+    // Media player control over WebSocket (Step 12: audio.control scope)
     if (packet.packetType === 'AUDIO_CONTROL') {
+      const wsOwner = resolveWsAuthorizedOwner(socket);
+      if (!isRemoteScopeAllowed(wsOwner, 'audio.control')) {
+        sendWsPacket(socket, {
+          magic: 'SK', version: 1, packetId: Date.now(), timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'SCOPE_DENIED', action: 'AUDIO_CONTROL', error: "Missing required scope 'audio.control'." },
+        });
+        return;
+      }
       controlMediaPlayback(packet.payload?.action, packet.payload?.playerId, socket)
         .catch(() => console.warn('[Bridge Audio] Media command failed'));
       return;
     }
 
-    // Speaker mute toggle over WebSocket
+    // Speaker mute toggle over WebSocket (Step 12: audio.control scope)
     if (packet.packetType === 'AUDIO_MUTE_SPEAKER') {
+      const wsOwner = resolveWsAuthorizedOwner(socket);
+      if (!isRemoteScopeAllowed(wsOwner, 'audio.control')) {
+        sendWsPacket(socket, {
+          magic: 'SK', version: 1, packetId: Date.now(), timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'SCOPE_DENIED', action: 'AUDIO_MUTE_SPEAKER', error: "Missing required scope 'audio.control'." },
+        });
+        return;
+      }
       if (typeof packet.payload?.mute === 'boolean') {
         setSpeakerMute(packet.payload.mute);
       } else {
@@ -5817,14 +5986,31 @@ function handleWsMessage(socket, messageStr) {
       return;
     }
 
-    // YouTube / Offline Music Connector Track Broadcast
+    // YouTube / Offline Music Connector Track Broadcast (Step 12: audio.control scope)
     if (packet.packetType === 'MUSIC_NOW_PLAYING') {
+      const wsOwner = resolveWsAuthorizedOwner(socket);
+      if (!isRemoteScopeAllowed(wsOwner, 'audio.control')) {
+        sendWsPacket(socket, {
+          magic: 'SK', version: 1, packetId: Date.now(), timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'SCOPE_DENIED', action: 'MUSIC_NOW_PLAYING', error: "Missing required scope 'audio.control'." },
+        });
+        return;
+      }
       publishMusicMetadata(packet.payload);
       return;
     }
 
-    // Git Activity Event
+    // Git Activity Event (Step 12: owner-only)
     if (packet.packetType === 'GIT_ACTIVITY_EVENT') {
+      if (!socket.isLocalDesktop) {
+        sendWsPacket(socket, {
+          magic: 'SK', version: 1, packetId: Date.now(), timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'OWNER_ONLY', action: 'GIT_ACTIVITY_EVENT', error: 'Only the desktop owner can emit git activity events.' },
+        });
+        return;
+      }
       if (packet.payload?.action) {
         broadcastGitActivity(packet.payload.action);
       }
@@ -5883,12 +6069,44 @@ function handleWsMessage(socket, messageStr) {
     }
 
     if (packet.packetType === 'NOTIFICATION_POST') {
+      const wsOwner = resolveWsAuthorizedOwner(socket);
+      if (!isRemoteScopeAllowed(wsOwner, 'notify.write')) {
+        sendWsPacket(socket, {
+          magic: 'SK', version: 1, packetId: Date.now(), timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'SCOPE_DENIED', action: 'NOTIFICATION_POST', error: "Missing required scope 'notify.write'." },
+        });
+        return;
+      }
+      if (wsOwner && !wsOwner.isLoopback && packet.payload && (packet.payload.packageName === 'com.soko.cli' || packet.payload.package_name === 'com.soko.cli')) {
+        sendWsPacket(socket, {
+          magic: 'SK', version: 1, packetId: Date.now(), timestamp: Date.now(),
+          packetType: 'SECURITY_ALERT',
+          payload: { status: 'forbidden', code: 'SPOOFED_PACKAGE', action: 'NOTIFICATION_POST', error: 'Remote devices cannot impersonate com.soko.cli notifications.' },
+        });
+        return;
+      }
       if (pairedDevice) {
         pairedDevice.lastSeen = Date.now();
       }
+      broadcastPacket(packet, socket);
+      console.log(`[Bridge WS] Relayed packet: ${packet.packetType}`);
+      return;
     }
 
-    // Default: broadcast to all other peers (e.g. phone -> desktop Dynamic Island)
+    // Step 12: Explicit allowlist for peer relay (reject arbitrary unknown packet types)
+    const ALLOWED_RELAY_PACKETS = new Set(['AUDIO_STATUS', 'AGENT_ACTIVITY_STATUS']);
+    if (!ALLOWED_RELAY_PACKETS.has(packet.packetType)) {
+      sendWsPacket(socket, {
+        magic: 'SK', version: 1, packetId: Date.now(), timestamp: Date.now(),
+        packetType: 'SECURITY_ALERT',
+        payload: { status: 'forbidden', code: 'UNSUPPORTED_PACKET_TYPE', action: String(packet.packetType || ''), error: 'Packet type is not permitted for relay.' },
+      });
+      return;
+    }
+    if (!socket.isLocalDesktop && !socket.isAuthorized) {
+      return;
+    }
     broadcastPacket(packet, socket);
     console.log(`[Bridge WS] Relayed packet: ${packet.packetType}`);
   } catch (e) {
@@ -6208,8 +6426,35 @@ const serverHandler = (req, res, options = {}) => {
     res.writeContinue();
   }
 
-  // 0. Zero-Configuration Network Discovery & QR Endpoints (GET /api/discovery, GET /api/discovery/qr)
+  // 0. Zero-Configuration Network Discovery & QR Endpoints (Step 12: omit SAS PIN for non-loopback callers)
   if (url.pathname === '/api/discovery' || url.pathname === '/api/discovery/qr') {
+    const discOwner = resolveHttpAuthorizedOwner(req);
+    const isLocalOwner = Boolean(discOwner && discOwner.isLoopback);
+    if (!isLocalOwner && url.pathname === '/api/discovery/qr') {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'OWNER_ONLY', error: 'Pairing QR codes are only served to the desktop owner.' }));
+      return;
+    }
+    if (!isLocalOwner && url.pathname === '/api/discovery') {
+      if (url.searchParams.get('format') === 'qr' || url.searchParams.get('format') === 'svg') {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, code: 'OWNER_ONLY', error: 'Pairing QR codes are only served to the desktop owner.' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache, no-store, must-revalidate' });
+      res.end(JSON.stringify({
+        service: 'soko',
+        protocol: 'soko-v1',
+        version: appVersion,
+        port: PORT,
+        tls: true,
+        certFingerprint: tlsEngine.getFingerprint(),
+        requiresPairing: !pairedDevice || !pairedDevice.isAuthorized,
+        paired: Boolean(pairedDevice && pairedDevice.isAuthorized),
+        timestamp: Date.now(),
+      }));
+      return;
+    }
     if (handleDiscoveryHttpRequest(req, res, {
       name: `Soko (${os.hostname()})`,
       port: PORT,
@@ -6281,37 +6526,41 @@ const serverHandler = (req, res, options = {}) => {
     }
   }
 
-  // 2. Health and discovery status
+  // 2. Health and discovery status (Step 12: minimize unauth response)
   if (url.pathname === '/api/status' && req.method === 'GET') {
     const hasAuthorizedRemote = Array.from(activeClients).some((c) => !c.isLocalDesktop && c.isAuthorized);
     if (!hasAuthorizedRemote) {
       pairedDevice = null;
     }
-    const discovered = getDiscoveredUnpairedDevices();
+    const statusAuthed = isRequestAuthorized(req);
+    const statusOwner = statusAuthed ? resolveHttpAuthorizedOwner(req) : null;
+    const canViewDetails = Boolean(statusOwner && isRemoteScopeAllowed(statusOwner, 'device.read'));
+    const basePayload = {
+      status: 'online',
+      service: 'Soko Connection Bridge',
+      version: appVersion,
+      port: PORT,
+      requiresPairing: !pairedDevice || !pairedDevice.isAuthorized,
+      certFingerprint: tlsEngine.getFingerprint(),
+      tlsEnabled: true,
+      security: {
+        rateLimiting: true,
+        tokenExpiryDays: 30,
+        osTrustStore: true,
+        tlsFingerprint: tlsEngine.getFingerprint(),
+      },
+      remoteFeatures: getPublicRemoteFeaturesSummary(),
+    };
+    if (canViewDetails) {
+      const discovered = getDiscoveredUnpairedDevices();
+      basePayload.activeClients = activeClients.size;
+      basePayload.localIps = getLocalIps();
+      basePayload.pairedDevice = pairedDevice && pairedDevice.isAuthorized ? pairedDevice : null;
+      basePayload.discoveredDevice = discovered[0] || null;
+      basePayload.discoveredDevices = discovered;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(
-      JSON.stringify({
-        status: 'online',
-        service: 'Soko Connection Bridge',
-        version: appVersion,
-        activeClients: activeClients.size,
-        localIps: getLocalIps(),
-        port: PORT,
-        pairedDevice: pairedDevice && pairedDevice.isAuthorized ? pairedDevice : null,
-        discoveredDevice: discovered[0] || null,
-        discoveredDevices: discovered,
-        requiresPairing: !pairedDevice || !pairedDevice.isAuthorized,
-        certFingerprint: tlsEngine.getFingerprint(),
-        tlsEnabled: true,
-        security: {
-          rateLimiting: true,
-          tokenExpiryDays: 30,
-          osTrustStore: true,
-          tlsFingerprint: tlsEngine.getFingerprint(),
-        },
-        remoteFeatures: getPublicRemoteFeaturesSummary(),
-      })
-    );
+    res.end(JSON.stringify(basePayload));
     return;
   }
 
@@ -6557,8 +6806,18 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 3. Scan for available nearby devices (Bluetooth & Wi-Fi LAN)
+  // 3. Scan for available nearby devices (Step 12: owner-only)
   if (url.pathname === '/api/devices/scan' && req.method === 'GET') {
+    if (!isRequestAuthorized(req)) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner || !owner.isLoopback) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'OWNER_ONLY', error: 'Only the desktop owner can scan nearby devices.' }));
+      return;
+    }
     const devices = scanAvailableDevices();
     res.writeHead(200, {
       'Content-Type': 'application/json',
@@ -6568,8 +6827,18 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 3a. Discovered unauthenticated devices (Wi-Fi presence and scan results)
+  // 3a. Discovered unauthenticated devices (Step 12: owner-only)
   if (url.pathname === '/api/devices/discovered' && req.method === 'GET') {
+    if (!isRequestAuthorized(req)) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner || !owner.isLoopback) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'OWNER_ONLY', error: 'Only the desktop owner can list discovered devices.' }));
+      return;
+    }
     const devices = scanAvailableDevices();
     for (const client of activeClients) {
       if (!client || client.isLocalDesktop || client.isAuthorized) continue;
@@ -6678,20 +6947,17 @@ const serverHandler = (req, res, options = {}) => {
       res.end(JSON.stringify({ success: false, code: 'OWNER_ONLY', error: 'Only the desktop owner can approve pairing requests.' }));
       return;
     }
-    let bodyStr = '';
-    req.on('data', (chunk) => (bodyStr += chunk));
-    req.on('end', () => {
+    readJsonBody(req, res, 16 * 1024, (body) => {
       try {
-        const body = JSON.parse(bodyStr || '{}');
         const deviceId = body.deviceId || `dev-${Date.now()}`;
         const deviceName = body.name || body.deviceName || 'Companion Device';
         const model = body.model || 'Device';
         const transport = body.transport || 'dual';
         const rssi = typeof body.rssi === 'number' ? body.rssi : -50;
-        const enteredPin = (body.pin || '').replace(/\s+/g, '');
+        const enteredPin = String(body.pin || '').replace(/\s+/g, '');
         const expectedPin = activeSasPin.replace(/\s+/g, '');
 
-        if (enteredPin && enteredPin !== expectedPin) {
+        if (enteredPin && !safeEqualStrings(enteredPin, expectedPin)) {
           res.writeHead(400, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
           res.end(JSON.stringify({ success: false, error: 'PIN_MISMATCH', message: 'PIN mismatch. Please verify the 6-digit PIN.' }));
           return;
@@ -7020,16 +7286,13 @@ const serverHandler = (req, res, options = {}) => {
       return;
     }
 
-    let bodyStr = '';
-    req.on('data', (chunk) => (bodyStr += chunk));
-    req.on('end', () => {
+    readJsonBody(req, res, 16 * 1024, (body) => {
       try {
-        const body = JSON.parse(bodyStr || '{}');
         const deviceId = body.deviceId || `dev-${Date.now()}`;
-        const enteredPin = (body.pin || '').replace(/\s+/g, '');
+        const enteredPin = String(body.pin || '').replace(/\s+/g, '');
         const expectedPin = activeSasPin.replace(/\s+/g, '');
 
-        if (!enteredPin || enteredPin !== expectedPin) {
+        if (!enteredPin || !safeEqualStrings(enteredPin, expectedPin)) {
           const failResult = rateLimiter.recordFailure(clientIp);
           console.warn(`[Security HTTP] Unauthorized pair attempt from ${clientIp}. Entered: "${enteredPin}", Expected: "${expectedPin}" (Attempts: ${failResult.attempts})`);
 
@@ -7067,10 +7330,10 @@ const serverHandler = (req, res, options = {}) => {
         let companionSocket = null;
         for (const client of activeClients) {
           if (!client.isLocalDesktop) {
-            const clientIp = normalizeIp(client.remoteAddress);
+            const cIp = normalizeIp(client.remoteAddress);
             if (
               (client.deviceId && client.deviceId === deviceId) ||
-              (reqIp && clientIp && clientIp === reqIp)
+              (reqIp && cIp && cIp === reqIp)
             ) {
               client.deviceId = deviceId;
               client.deviceName = body.deviceName || 'Mobile Companion (Android)';
@@ -7089,6 +7352,7 @@ const serverHandler = (req, res, options = {}) => {
         }
 
         const sessionKey = crypto.randomBytes(32).toString('hex');
+        const pollToken = issuePairPollToken(deviceId, req.socket.remoteAddress);
         const pendingInfo = {
           socket: companionSocket,
           deviceId,
@@ -7106,7 +7370,7 @@ const serverHandler = (req, res, options = {}) => {
         pendingPairRequests.set(deviceId, pendingInfo);
         console.log(`[Security HTTP] PIN verified for ${pendingInfo.deviceName}. Awaiting human approval on desktop HUD...`);
 
-        // Dispatch approval card to desktop Dynamic Island
+        // Dispatch approval card to desktop Dynamic Island (owner-only via isClientAllowedBroadcast)
         broadcastPacket({
           magic: 'SK',
           version: 1,
@@ -7131,6 +7395,7 @@ const serverHandler = (req, res, options = {}) => {
             status: 'pending',
             message: 'PIN verified. Waiting for approval on desktop Dynamic Island.',
             deviceId,
+            pollToken,
           })
         );
       } catch (err) {
@@ -7143,13 +7408,29 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // Check Pair Status endpoint (Polled by mobile when pending)
+  // Check Pair Status endpoint (Step 12: rate-limited; NEVER returns credentials to unauthenticated deviceId polls)
   if (url.pathname === '/api/pair/status' && req.method === 'GET') {
+    const psIp = normalizeIp(req.socket.remoteAddress);
+    const psLimit = pairStatusLimiter.consume(psIp);
+    if (!psLimit.allowed && !(psIp === '127.0.0.1' && !req.headers['x-simulate-remote-ip'])) {
+      res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': String(psLimit.retryAfter) });
+      res.end(JSON.stringify({ error: 'RATE_LIMITED', retryAfter: psLimit.retryAfter }));
+      return;
+    }
     const deviceId = url.searchParams.get('deviceId');
+    const presentedPollToken = req.headers['x-soko-poll-token'] || url.searchParams.get('pollToken') || '';
+    const isLocalLoopback = (req.socket.remoteAddress === '127.0.0.1' || req.socket.remoteAddress === '::1' || req.socket.remoteAddress === '::ffff:127.0.0.1')
+      && !req.headers['x-simulate-remote-ip'];
     res.writeHead(200, {
       'Content-Type': 'application/json',
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
     });
     if (deviceId && trustedDevices.has(deviceId)) {
+      const canReceiveCreds = isLocalLoopback || consumePairPollToken(deviceId, presentedPollToken, req.socket.remoteAddress);
+      if (!canReceiveCreds) {
+        res.end(JSON.stringify({ status: 'paired' }));
+        return;
+      }
       const record = trustedDevices.get(deviceId);
       res.end(
         JSON.stringify({
@@ -7169,28 +7450,40 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // Automated Token Refresh endpoint (30-day token rotation cycle)
+  // Automated Token Refresh endpoint (Step 12: bounded body + rate-limited + auth.refresh scope)
   if ((url.pathname === '/api/auth/refresh' || url.pathname === '/api/pair/refresh') && req.method === 'POST') {
-    let bodyStr = '';
-    req.on('data', (c) => bodyStr += c);
-    req.on('end', () => {
-      try {
-        const body = JSON.parse(bodyStr || '{}');
-        const refreshToken = body.refreshToken || (req.headers['authorization'] || '').replace(/^Bearer\s+/, '').trim();
-        const deviceId = body.deviceId;
-        const result = tokenManager.rotateToken(refreshToken, deviceId);
-        if (result.success) {
-          console.log(`[Security] Successfully rotated Bearer token via HTTP refresh for device ${result.deviceId}`);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(result));
-        } else {
-          console.warn(`[Security Alert] Rejected invalid token refresh attempt: ${result.error}`);
-          res.writeHead(401, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(result));
+    const refreshIp = req.socket.remoteAddress;
+    const rl = authRefreshRateLimiter.checkLimit(refreshIp);
+    if (!rl.allowed) {
+      res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': String(rl.retryAfter) });
+      res.end(JSON.stringify({ success: false, error: 'RATE_LIMITED', retryAfter: rl.retryAfter }));
+      return;
+    }
+    readJsonBody(req, res, 16 * 1024, (body) => {
+      const refreshToken = body.refreshToken || (req.headers['authorization'] || '').replace(/^Bearer\s+/, '').trim();
+      const deviceId = body.deviceId;
+      const burstKey = deviceId ? `device:${deviceId}` : `ip:${normalizeIp(refreshIp)}`;
+      const burst = refreshBurstLimiter.consume(burstKey);
+      if (!burst.allowed) {
+        res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': String(burst.retryAfter) });
+        res.end(JSON.stringify({ success: false, error: 'RATE_LIMITED', retryAfter: burst.retryAfter }));
+        return;
+      }
+      const result = tokenManager.rotateToken(refreshToken, deviceId);
+      if (result.success) {
+        authRefreshRateLimiter.recordSuccess(refreshIp);
+        console.log(`[Security] Successfully rotated Bearer token via HTTP refresh for device ${result.deviceId}`);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+      } else {
+        if (result.error === 'SCOPE_DENIED') {
+          sendScopeDeniedHttp(res, 'auth.refresh');
+          return;
         }
-      } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: err.message }));
+        authRefreshRateLimiter.recordFailure(refreshIp);
+        console.warn(`[Security Alert] Rejected invalid token refresh attempt: ${result.error}`);
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
       }
     });
     return;
@@ -7340,48 +7633,52 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 3. Push incoming notification from phone (HTTP POST - Protected: requires pairing)
+  // 3. Push incoming notification from phone (Step 12: notify.write scope + bounded body + rate limit + anti-spoof)
   if (url.pathname === '/api/notify' && req.method === 'POST') {
     if (!isRequestAuthorized(req)) {
-      rejectUnauthorized(res);
+      rejectUnauthorized(res, req);
       return;
     }
-    let body = '';
-    req.on('data', (chunk) => (body += chunk));
-    req.on('end', () => {
-      try {
-        const data = JSON.parse(body);
-        const packet = {
-          magic: 'SK',
-          version: 1,
-          packetId: Date.now(),
-          timestamp: Date.now(),
-          packetType: 'NOTIFICATION_POST',
-          payload: {
-            id: data.id || `notif-${Date.now()}`,
-            appName: data.appName || data.app_name || 'Messages',
-            packageName: data.packageName || data.package_name || 'com.soko.app',
-            title: data.title || 'Mobile Notification',
-            body: data.body || '',
-            priority: data.priority || (data.isImportant ? 'high' : 'normal'),
-            isImportant: Boolean(data.isImportant || data.important || data.priority === 'high' || data.priority === 'urgent'),
-            timestamp: Date.now(),
-          },
-        };
-
-        if (pairedDevice) {
-          pairedDevice.lastSeen = Date.now();
-        }
-
-        broadcastPacket(packet);
-        console.log(`[Bridge HTTP] Mirrored notification: [${packet.payload.appName}] ${packet.payload.title}`);
-
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-        res.end(JSON.stringify({ success: true, packetId: packet.packetId }));
-      } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-        res.end(JSON.stringify({ error: err.message }));
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!isRemoteScopeAllowed(owner, 'notify.write')) {
+      sendScopeDeniedHttp(res, 'notify.write');
+      return;
+    }
+    if (!checkRemoteMutationRate(owner, req, res)) return;
+    readJsonBody(req, res, 32 * 1024, (data) => {
+      const pkg = data.packageName || data.package_name || 'com.soko.app';
+      if (!owner.isLoopback && pkg === 'com.soko.cli') {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, code: 'SPOOFED_PACKAGE', error: 'Remote devices cannot impersonate com.soko.cli notifications.' }));
+        return;
       }
+      const packet = {
+        magic: 'SK',
+        version: 1,
+        packetId: Date.now(),
+        timestamp: Date.now(),
+        packetType: 'NOTIFICATION_POST',
+        payload: {
+          id: data.id || `notif-${Date.now()}`,
+          appName: data.appName || data.app_name || 'Messages',
+          packageName: pkg,
+          title: data.title || 'Mobile Notification',
+          body: data.body || '',
+          priority: data.priority || (data.isImportant ? 'high' : 'normal'),
+          isImportant: Boolean(data.isImportant || data.important || data.priority === 'high' || data.priority === 'urgent'),
+          timestamp: Date.now(),
+        },
+      };
+
+      if (pairedDevice) {
+        pairedDevice.lastSeen = Date.now();
+      }
+
+      broadcastPacket(packet);
+      console.log(`[Bridge HTTP] Mirrored notification: [${packet.payload.appName}] ${packet.payload.title}`);
+
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+      res.end(JSON.stringify({ success: true, packetId: packet.packetId }));
     });
     return;
   }
@@ -7553,7 +7850,7 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 5. Trigger high-speed file transfer (Protected)
+  // 5. Trigger high-speed file transfer (Step 12: files.write scope + bounded body)
   if (url.pathname === '/api/transfer' && req.method === 'POST') {
     if (!isAuthorized) {
       rejectUnauthorized(res, req);
@@ -7564,30 +7861,24 @@ const serverHandler = (req, res, options = {}) => {
       rejectUnauthorized(res, req);
       return;
     }
-
-    let body = '';
-    req.on('data', (chunk) => (body += chunk));
-    req.on('end', () => {
-      try {
-        const data = body ? JSON.parse(body) : {};
-        const filename = data.filename || 'soko-v1.0.0-release.apk';
-        if (!startSimulatedTransfer(filename, owner.deviceKey, owner.isLoopback)) {
-          res.writeHead(409, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Another transfer is currently in progress.', code: 'TRANSFER_BUSY' }));
-          return;
-        }
-
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: true, filename }));
-      } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: err.message }));
+    if (!isRemoteScopeAllowed(owner, 'files.write')) {
+      sendScopeDeniedHttp(res, 'files.write');
+      return;
+    }
+    readJsonBody(req, res, 16 * 1024, (data) => {
+      const filename = data.filename || 'soko-v1.0.0-release.apk';
+      if (!startSimulatedTransfer(filename, owner.deviceKey, owner.isLoopback)) {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Another transfer is currently in progress.', code: 'TRANSFER_BUSY' }));
+        return;
       }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, filename }));
     });
     return;
   }
 
-  // 6. Cancel file transfer endpoint (Protected, Step 10: device-owned cancellation)
+  // 6. Cancel file transfer endpoint (Step 10/12: files.write own or files.manage)
   if (url.pathname === '/api/transfer/cancel' && req.method === 'POST') {
     if (!isAuthorized) {
       rejectUnauthorized(res, req);
@@ -7596,6 +7887,10 @@ const serverHandler = (req, res, options = {}) => {
     const owner = resolveHttpAuthorizedOwner(req);
     if (!owner) {
       rejectUnauthorized(res, req);
+      return;
+    }
+    if (!isRemoteScopeAllowed(owner, 'files.write') && !isRemoteScopeAllowed(owner, 'files.manage')) {
+      sendScopeDeniedHttp(res, 'files.write');
       return;
     }
     let body = '';
@@ -7644,7 +7939,7 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 7. Retry file transfer endpoint (Protected)
+  // 7. Retry file transfer endpoint (Step 12: files.write scope)
   if (url.pathname === '/api/transfer/retry' && req.method === 'POST') {
     if (!isAuthorized) {
       rejectUnauthorized(res, req);
@@ -7653,6 +7948,10 @@ const serverHandler = (req, res, options = {}) => {
     const owner = resolveHttpAuthorizedOwner(req);
     if (!owner) {
       rejectUnauthorized(res, req);
+      return;
+    }
+    if (!isRemoteScopeAllowed(owner, 'files.write')) {
+      sendScopeDeniedHttp(res, 'files.write');
       return;
     }
     if (!startSimulatedTransfer('soko-v1.0.0-release.apk', owner.deviceKey, owner.isLoopback)) {
@@ -7665,7 +7964,7 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 8. Real file binary upload (Step 09/10: isolated per-transfer state, unique 0600 temp files, race-safe no-overwrite publish)
+  // 8. Real file binary upload (Step 09/10/12: files.write scope + isolated per-transfer state)
   if (url.pathname === '/api/upload' && (req.method === 'POST' || req.method === 'PUT')) {
     if (!isAuthorized) {
       rejectUnauthorized(res, req);
@@ -7674,6 +7973,10 @@ const serverHandler = (req, res, options = {}) => {
     const owner = resolveHttpAuthorizedOwner(req);
     if (!owner) {
       rejectUnauthorized(res, req);
+      return;
+    }
+    if (!isRemoteScopeAllowed(owner, 'files.write')) {
+      sendScopeDeniedHttp(res, 'files.write');
       return;
     }
 
@@ -8061,10 +8364,14 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 9. List transferred files in storage (Protected)
+  // 9. List transferred files in storage (Step 12: files.read scope)
   if (url.pathname === '/api/transfers' && req.method === 'GET') {
     if (!isRequestAuthorized(req)) {
-      rejectUnauthorized(res);
+      rejectUnauthorized(res, req);
+      return;
+    }
+    if (!isRemoteScopeAllowed(resolveHttpAuthorizedOwner(req), 'files.read')) {
+      sendScopeDeniedHttp(res, 'files.read');
       return;
     }
     try {
@@ -8147,11 +8454,17 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 11. Download / Stream transferred file to client (Protected: mobile or desktop browser/viewer)
+  // 11. Download / Stream transferred file to client (Step 12: files.read / audio.read scope + Range/Content-Disposition hardening)
   if ((url.pathname.startsWith('/transfers/') || url.pathname === '/api/transfers/download') && (req.method === 'GET' || req.method === 'HEAD')) {
     const isMusicCache = url.pathname.startsWith('/transfers/music/');
-    if (!isMusicCache && !isRequestAuthorized(req)) {
-      rejectUnauthorized(res);
+    if (!isRequestAuthorized(req)) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const dlOwner = resolveHttpAuthorizedOwner(req);
+    const reqScope = isMusicCache ? 'audio.read' : 'files.read';
+    if (!isRemoteScopeAllowed(dlOwner, reqScope)) {
+      sendScopeDeniedHttp(res, reqScope);
       return;
     }
     let rawFilename = '';
@@ -8231,11 +8544,17 @@ const serverHandler = (req, res, options = {}) => {
     const range = req.headers.range;
 
     if (range) {
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : stat.size - 1;
+      const m = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+      if (!m || (!m[1] && !m[2])) {
+        try { fs.closeSync(downloadFd); } catch {}
+        res.writeHead(416, { 'Content-Range': `bytes */${stat.size}`, 'Access-Control-Allow-Origin': '*' });
+        res.end();
+        return;
+      }
+      const start = m[1] ? parseInt(m[1], 10) : Math.max(0, stat.size - parseInt(m[2], 10));
+      const end = m[1] && m[2] ? parseInt(m[2], 10) : stat.size - 1;
 
-      if (isNaN(start) || start >= stat.size || end >= stat.size) {
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end < start || start >= stat.size || end >= stat.size) {
         try { fs.closeSync(downloadFd); } catch {}
         res.writeHead(416, {
           'Content-Range': `bytes */${stat.size}`,
@@ -8258,10 +8577,11 @@ const serverHandler = (req, res, options = {}) => {
       return;
     }
 
+    const safeDispName = String(cleanFilename).replace(/["\r\n\\]/g, '_');
     res.writeHead(200, {
       'Content-Type': mime,
       'Content-Length': stat.size,
-      'Content-Disposition': `${disposition}; filename="${cleanFilename}"`,
+      'Content-Disposition': `${disposition}; filename="${safeDispName}"; filename*=UTF-8''${encodeURIComponent(cleanFilename)}`,
       'Accept-Ranges': 'bytes',
       'Access-Control-Allow-Origin': '*',
       'Cache-Control': 'no-cache',
@@ -8271,8 +8591,16 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 12. Audio Status Endpoint
+  // 12. Audio Status Endpoint (Step 12: auth + audio.read scope)
   if (url.pathname === '/api/audio/status' && req.method === 'GET') {
+    if (!isRequestAuthorized(req)) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    if (!isRemoteScopeAllowed(resolveHttpAuthorizedOwner(req), 'audio.read')) {
+      sendScopeDeniedHttp(res, 'audio.read');
+      return;
+    }
     res.writeHead(200, {
       'Content-Type': 'application/json',
       'Access-Control-Allow-Origin': '*',
@@ -8281,133 +8609,153 @@ const serverHandler = (req, res, options = {}) => {
     return;
   }
 
-  // 12b. Audio Player Control Endpoint (play-pause, next, prev)
+  // 12b. Audio Player Control Endpoint (Step 12: audio.control scope + bounded body + rate limit)
   if (url.pathname === '/api/audio/control' && req.method === 'POST') {
     if (!isRequestAuthorized(req)) {
-      rejectUnauthorized(res);
+      rejectUnauthorized(res, req);
       return;
     }
-    let body = '';
-    req.on('data', (chunk) => (body += chunk));
-    req.on('end', async () => {
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!isRemoteScopeAllowed(owner, 'audio.control')) {
+      sendScopeDeniedHttp(res, 'audio.control');
+      return;
+    }
+    if (!checkRemoteMutationRate(owner, req, res)) return;
+    readJsonBody(req, res, 16 * 1024, async (data) => {
       try {
-        const { action, playerId } = JSON.parse(body) || {};
+        const { action, playerId } = data || {};
         const success = await controlMediaPlayback(action, playerId);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ success, action, isPlaying: currentPlayback().isPlaying }));
-      } catch (err) {
-        res.writeHead(err instanceof SyntaxError ? 400 : 500, { 'Content-Type': 'application/json' });
+      } catch {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ success: false }));
       }
     });
     return;
   }
 
-  // 12c. Speaker Mute Toggle Endpoint (Mute / Unmute PC Speaker)
+  // 12c. Speaker Mute Toggle Endpoint (Step 12: audio.control scope + bounded body + rate limit)
   if (url.pathname === '/api/audio/mute-speaker' && req.method === 'POST') {
     if (!isRequestAuthorized(req)) {
-      rejectUnauthorized(res);
+      rejectUnauthorized(res, req);
       return;
     }
-    let body = '';
-    req.on('data', (chunk) => (body += chunk));
-    req.on('end', () => {
-      try {
-        const data = body ? JSON.parse(body) : {};
-        let isMuted = false;
-        if (typeof data.mute === 'boolean') {
-          setSpeakerMute(data.mute);
-          isMuted = data.mute;
-        } else if (data.action === 'mute') {
-          setSpeakerMute(true);
-          isMuted = true;
-        } else if (data.action === 'unmute') {
-          setSpeakerMute(false);
-          isMuted = false;
-        } else {
-          isMuted = toggleSpeakerMute();
-        }
-        broadcastAudioStatus();
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-        res.end(JSON.stringify({ success: true, isMuted }));
-      } catch (err) {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: err.message }));
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!isRemoteScopeAllowed(owner, 'audio.control')) {
+      sendScopeDeniedHttp(res, 'audio.control');
+      return;
+    }
+    if (!checkRemoteMutationRate(owner, req, res)) return;
+    readJsonBody(req, res, 16 * 1024, (data) => {
+      let isMuted = false;
+      if (typeof data.mute === 'boolean') {
+        setSpeakerMute(data.mute);
+        isMuted = data.mute;
+      } else if (data.action === 'mute') {
+        setSpeakerMute(true);
+        isMuted = true;
+      } else if (data.action === 'unmute') {
+        setSpeakerMute(false);
+        isMuted = false;
+      } else {
+        isMuted = toggleSpeakerMute();
       }
+      broadcastAudioStatus();
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+      res.end(JSON.stringify({ success: true, isMuted }));
     });
     return;
   }
 
-  // 12d. Audio Streaming Auto-Mute Settings
+  // 12d. Audio Streaming Auto-Mute Settings (Step 12: audio.control scope + bounded body)
   if (url.pathname === '/api/audio/settings' && req.method === 'POST') {
     if (!isRequestAuthorized(req)) {
-      rejectUnauthorized(res);
+      rejectUnauthorized(res, req);
       return;
     }
-    let body = '';
-    req.on('data', (chunk) => (body += chunk));
-    req.on('end', () => {
-      try {
-        const data = body ? JSON.parse(body) : {};
-        if (typeof data.autoMuteSpeakerOnStream === 'boolean') {
-          autoMuteSpeakerOnStream = data.autoMuteSpeakerOnStream;
-        }
-        broadcastAudioStatus();
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-        res.end(JSON.stringify({ success: true, autoMuteSpeakerOnStream }));
-      } catch (err) {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: err.message }));
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!isRemoteScopeAllowed(owner, 'audio.control')) {
+      sendScopeDeniedHttp(res, 'audio.control');
+      return;
+    }
+    if (!checkRemoteMutationRate(owner, req, res)) return;
+    readJsonBody(req, res, 16 * 1024, (data) => {
+      if (typeof data.autoMuteSpeakerOnStream === 'boolean') {
+        autoMuteSpeakerOnStream = data.autoMuteSpeakerOnStream;
       }
+      broadcastAudioStatus();
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+      res.end(JSON.stringify({ success: true, autoMuteSpeakerOnStream }));
     });
     return;
   }
 
-  // 12e. Music Connector Now Playing Endpoint
+  // 12e. Music Connector Now Playing Endpoint (Step 12: auth + audio.read/audio.control + bounded body)
   if (url.pathname === '/api/music/now-playing' && (req.method === 'GET' || req.method === 'POST')) {
+    if (!isRequestAuthorized(req)) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
     if (req.method === 'GET') {
+      if (!isRemoteScopeAllowed(owner, 'audio.read')) {
+        sendScopeDeniedHttp(res, 'audio.read');
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
       res.end(JSON.stringify(latestMusicNowPlaying || { isPlaying: false }));
       return;
     }
-    if (req.method === 'POST') {
-      let body = '';
-      req.on('data', (chunk) => (body += chunk));
-      req.on('end', () => {
-        try {
-          publishMusicMetadata(body ? JSON.parse(body) : {});
-          res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-          res.end(JSON.stringify({ success: true, payload: latestMusicNowPlaying }));
-        } catch (err) {
-          res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: err.message }));
-        }
-      });
+    if (!isRemoteScopeAllowed(owner, 'audio.control')) {
+      sendScopeDeniedHttp(res, 'audio.control');
       return;
     }
-  }
-
-  // 12f. Git Activity Event Endpoint
-  if (url.pathname === '/api/git/event' && req.method === 'POST') {
-    let body = '';
-    req.on('data', (chunk) => (body += chunk));
-    req.on('end', () => {
-      try {
-        const data = body ? JSON.parse(body) : {};
-        const action = data.action === 'push' ? 'push' : 'commit';
-        broadcastGitActivity(action);
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-        res.end(JSON.stringify({ success: true, action }));
-      } catch (err) {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: err.message }));
-      }
+    if (!checkRemoteMutationRate(owner, req, res)) return;
+    readJsonBody(req, res, 16 * 1024, (data) => {
+      publishMusicMetadata(data);
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+      res.end(JSON.stringify({ success: true, payload: latestMusicNowPlaying }));
     });
     return;
   }
 
-  // 13. Audio Stream Endpoint (Live desktop audio stream to mobile: Opus WebM or MP3)
+  // 12f. Git Activity Event Endpoint (Step 12: owner-only + bounded body)
+  if (url.pathname === '/api/git/event' && req.method === 'POST') {
+    if (!isRequestAuthorized(req)) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    const owner = resolveHttpAuthorizedOwner(req);
+    if (!owner || !owner.isLoopback) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'OWNER_ONLY', error: 'Only the desktop owner can emit git activity events.' }));
+      return;
+    }
+    readJsonBody(req, res, 16 * 1024, (data) => {
+      const action = data.action === 'push' ? 'push' : 'commit';
+      broadcastGitActivity(action);
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+      res.end(JSON.stringify({ success: true, action }));
+    });
+    return;
+  }
+
+  // 13. Audio Stream Endpoint (Step 12: auth + audio.read scope + concurrency cap)
   if (url.pathname === '/api/audio/stream' && (req.method === 'GET' || req.method === 'HEAD')) {
+    if (!isRequestAuthorized(req)) {
+      rejectUnauthorized(res, req);
+      return;
+    }
+    if (!isRemoteScopeAllowed(resolveHttpAuthorizedOwner(req), 'audio.read')) {
+      sendScopeDeniedHttp(res, 'audio.read');
+      return;
+    }
+    if (req.method !== 'HEAD' && (activeAudioStreamsMp3.size + activeAudioStreamsOpus.size) >= MAX_AUDIO_STREAM_CLIENTS) {
+      res.writeHead(429, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'STREAM_CAP_REACHED', error: 'Maximum concurrent audio stream listeners reached.' }));
+      return;
+    }
     const requestedCodec = (url.searchParams.get('codec') || '').toLowerCase().trim();
     const useOpus = requestedCodec === 'opus';
     const contentType = useOpus ? 'audio/webm; codecs=opus' : 'audio/mpeg';

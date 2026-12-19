@@ -281,17 +281,15 @@ process.stdout.write('STUB_AGY_OK');
 
   try {
     // ── 1. Unit tests for capability_policy.js ────────────────────────────────
-    check('validateRequestedScopes blocks device.manage, *, reserved, unknown, and deduplicates valid scopes', () => {
+    check('validateRequestedScopes blocks device.manage, *, unknown, and deduplicates all 12 enforced scopes', () => {
       assert.strictEqual(validateRequestedScopes(['device.manage']).ok, false);
       assert.strictEqual(validateRequestedScopes(['*']).ok, false);
-      assert.strictEqual(validateRequestedScopes(['files.write']).ok, false);
-      assert.strictEqual(validateRequestedScopes(['notify.write']).ok, false);
       assert.strictEqual(validateRequestedScopes(['shell.exec']).ok, false);
       assert.strictEqual(validateRequestedScopes('cli.read').ok, false);
       assert.strictEqual(validateRequestedScopes([123]).ok, false);
-      const ok = validateRequestedScopes(['cli.read', 'agent.read', 'cli.read']);
+      const ok = validateRequestedScopes(['cli.read', 'agent.read', 'files.write', 'notify.write', 'auth.refresh', 'cli.read']);
       assert.strictEqual(ok.ok, true);
-      assert.deepStrictEqual(ok.scopes, ['cli.read', 'agent.read']);
+      assert.deepStrictEqual(ok.scopes, ['cli.read', 'agent.read', 'files.write', 'notify.write', 'auth.refresh']);
     });
 
     check('loadRemoteFeatures defaults OFF, persists 0600, and fails closed on corrupt JSON', () => {
@@ -578,10 +576,10 @@ process.stdout.write('STUB_AGY_OK');
       assert.strictEqual(enRes.status, 200);
       assert.strictEqual((await httpJson(port, 'POST', '/api/cli', { command: 'sysinfo' }, aliceHeaders)).body.code, 'SCOPE_DENIED');
 
-      // Grant cli.read -> allowed for safe commands, blocked for prototype/removed/args
+      // Grant cli.read (preserving default auth.refresh so socket stays connected) -> allowed for safe commands, blocked for prototype/removed/args
       const grantRes = await httpJson(port, 'POST', '/api/devices/scopes', {
         deviceId: alice.deviceId,
-        scopes: ['device.read', 'telemetry.read', 'cli.read'],
+        scopes: ['device.read', 'telemetry.read', 'auth.refresh', 'cli.read'],
       });
       assert.strictEqual(grantRes.status, 200);
 
@@ -623,10 +621,10 @@ process.stdout.write('STUB_AGY_OK');
       // Still denied without agent.prompt scope
       assert.strictEqual((await httpJson(port, 'POST', '/api/agent/prompt', { sessionId: okSessionId, prompt: 'hello' }, aliceHeaders)).body.code, 'SCOPE_DENIED');
 
-      // Grant agent.read & agent.prompt to Alice
+      // Grant agent.read & agent.prompt to Alice (preserving default auth.refresh)
       assert.strictEqual((await httpJson(port, 'POST', '/api/devices/scopes', {
         deviceId: alice.deviceId,
-        scopes: ['device.read', 'telemetry.read', 'cli.read', 'agent.read', 'agent.prompt'],
+        scopes: ['device.read', 'telemetry.read', 'auth.refresh', 'cli.read', 'agent.read', 'agent.prompt'],
       })).status, 200);
 
       // Symlinked transcript cannot be read
@@ -731,6 +729,10 @@ process.stdout.write('STUB_AGY_OK');
     });
 
     await checkAsync('ENCRYPTED_PACKET unwrapping preserves sibling fields when innerType is set', async () => {
+      assert.strictEqual((await httpJson(port, 'POST', '/api/devices/scopes', {
+        deviceId: alice.deviceId,
+        scopes: ['device.read', 'telemetry.read', 'auth.refresh', 'cli.read', 'agent.read', 'agent.prompt', 'notify.write'],
+      })).status, 200);
       desktop.clearQueue();
       alice.client.send(alice.cipher.encrypt(
         { type: 'NOTIFICATION_POST', title: 'KeepTitle', body: 'KeepBody', payload: { nested: true } },

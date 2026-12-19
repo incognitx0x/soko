@@ -527,7 +527,7 @@ async function runSecurityTests() {
 
     const resGrantAgent = await request('POST', '/api/devices/scopes', {
       deviceId: testDeviceId,
-      scopes: ['device.read', 'telemetry.read', 'agent.read'],
+      scopes: ['device.read', 'telemetry.read', 'auth.refresh', 'agent.read', 'notify.write'],
     });
     assert(resGrantAgent.status === 200, 'Owner grants agent.read scope via POST /api/devices/scopes');
 

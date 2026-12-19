@@ -12,33 +12,18 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const {
+  REMOTE_CAPABILITIES,
+  ENFORCED_REMOTE_CAPABILITIES,
+  RESERVED_REMOTE_CAPABILITIES,
+  DEFAULT_DEVICE_SCOPES,
+  safeEqualStrings,
+  assertPrivateRegularFile,
+  atomicWritePrivateFile,
+} = require('../packages/security');
 
-// Step 11 (S-04): Capabilities enforced on HTTP/WS handlers & broadcasts today.
-const ENFORCED_REMOTE_CAPABILITIES = Object.freeze([
-  'device.read',
-  'telemetry.read',
-  'agent.read',
-  'agent.prompt',
-  'cli.read',
-]);
-// Reserved capabilities scheduled for enforcement in Step 12 — rejected until active
-// so operators never get a false least-privilege guarantee.
-const RESERVED_REMOTE_CAPABILITIES = Object.freeze([
-  'files.write',
-  'files.read',
-  'files.manage',
-  'audio.read',
-  'audio.control',
-  'notify.write',
-  'auth.refresh',
-]);
-const REMOTE_CAPABILITIES = Object.freeze([
-  ...ENFORCED_REMOTE_CAPABILITIES,
-  ...RESERVED_REMOTE_CAPABILITIES,
-]);
 const ENFORCED_CAPABILITY_SET = new Set(ENFORCED_REMOTE_CAPABILITIES);
 const RESERVED_CAPABILITY_SET = new Set(RESERVED_REMOTE_CAPABILITIES);
-const DEFAULT_DEVICE_SCOPES = Object.freeze(['device.read', 'telemetry.read']);
 
 // Defense-in-depth heuristic layered on top of removing --dangerously-skip-permissions.
 // Natural-language phrasing can bypass regex inspection, so callers must still rely on
@@ -109,6 +94,7 @@ function loadRemoteFeatures(configDir) {
   const filePath = getRemoteFeaturesPath(configDir);
   if (!fs.existsSync(filePath)) return defaultRemoteFeatures();
   try {
+    assertPrivateRegularFile(filePath, true);
     const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       return defaultRemoteFeatures();
@@ -140,9 +126,7 @@ function loadRemoteFeatures(configDir) {
 }
 
 function saveRemoteFeatures(configDir, features) {
-  fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
   const filePath = getRemoteFeaturesPath(configDir);
-  const tmpPath = `${filePath}.tmp.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
   const payload = {
     version: 1,
     remoteCliEnabled: features.remoteCliEnabled === true,
@@ -150,14 +134,7 @@ function saveRemoteFeatures(configDir, features) {
     approvedWorkspaces: Array.isArray(features.approvedWorkspaces) ? features.approvedWorkspaces.slice(0, 32) : [],
     updatedAt: Date.now(),
   };
-  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });
-  if (os.platform() !== 'win32') {
-    try { fs.chmodSync(tmpPath, 0o600); } catch {}
-  }
-  fs.renameSync(tmpPath, filePath);
-  if (os.platform() !== 'win32') {
-    try { fs.chmodSync(filePath, 0o600); } catch {}
-  }
+  atomicWritePrivateFile(filePath, JSON.stringify(payload, null, 2));
   return payload;
 }
 
@@ -197,14 +174,6 @@ function isPathWithinApprovedWorkspaces(targetPath, approvedWorkspaces) {
 
 function sha256Hex(str) {
   return crypto.createHash('sha256').update(String(str), 'utf8').digest('hex');
-}
-
-function safeEqualStrings(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string') return false;
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 /**
